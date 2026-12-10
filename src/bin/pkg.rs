@@ -12,7 +12,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -42,7 +42,7 @@ usage: pkg <command> [options]
   pkg search <query> [--json]
   pkg info <package-id>
   pkg install <path.mpkg | package-id[@version]>
-  pkg update <path.mpkg | package-id[@version]>
+  pkg update [--allow-downgrade] <path.mpkg | package-id[@version]>
   pkg remove <package-id>";
 
 const SYSTEM_REPOSITORIES: &str = "/system/developer/pkg/repositories.conf";
@@ -63,6 +63,11 @@ const MAX_SHA256_BYTES: usize = 4 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// One range request. Kept below the network service response limit.
 const MAX_PACKAGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Matches `mochios-package-protocol`'s maximum accepted package file.
+const MAX_LOCAL_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MPKG_HEADER_BYTES: usize = 32;
+const TAR_BLOCK_BYTES: usize = 512;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -169,7 +174,10 @@ fn package_failure(context: &str, error: io::Error) -> Failure {
 // ---------------------------------------------------------------------------
 
 /// Mirrors `mochios-package-protocol`'s package id validation so that this
-/// client never produces a request the service would reject.
+/// client never produces a request the service would reject. `docs/mpkg.md`
+/// asks publishers for a lowercase reverse-domain id, but the wire validator
+/// (and therefore this CLI) also accepts uppercase letters and `_`; being
+/// stricter here would reject packages the service accepts.
 fn valid_package_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -308,11 +316,22 @@ fn safe_component(value: &str) -> String {
         .collect()
 }
 
-fn temporary_package_path(package_id: &str, version: &str) -> PathBuf {
-    PathBuf::from(format!(
-        "/tmp/pkg-{}-{}.mpkg",
+fn temporary_package_name(package_id: &str, version: &str, process: u32, request: u64) -> String {
+    format!(
+        "/tmp/pkg-{}-{}-{process}-{request}.mpkg",
         safe_component(package_id),
         safe_component(version)
+    )
+}
+
+/// A unique staging path. The process and request ids keep concurrent or
+/// repeated runs from reusing (and truncating) each other's file.
+fn temporary_package_path(package_id: &str, version: &str) -> PathBuf {
+    PathBuf::from(temporary_package_name(
+        package_id,
+        version,
+        std::process::id(),
+        next_request_id(),
     ))
 }
 
@@ -341,6 +360,278 @@ fn parse_package_subject(subject: &str) -> Result<(String, Option<String>)> {
         )));
     }
     Ok((package_id.to_owned(), version.map(str::to_owned)))
+}
+
+// ---------------------------------------------------------------------------
+// Local MPKG inspection
+// ---------------------------------------------------------------------------
+
+/// Identity of a local `.mpkg`, read from its own manifest. This is only used
+/// to bind a package transaction to the selected file; `package.service`
+/// still verifies the signature, payload and ownership continuity.
+#[derive(Debug, PartialEq, Eq)]
+struct LocalPackage {
+    package_id: String,
+    version: String,
+    digest: [u8; 32],
+}
+
+fn package_invalid(path: &Path, message: &str) -> Failure {
+    Failure::verification(format!("{}: {message}", path.display()))
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let text = field.split(|byte| *byte == 0).next()?.trim_ascii();
+    let mut value = 0u64;
+    for byte in text {
+        if !(b'0'..=b'7').contains(byte) {
+            return None;
+        }
+        value = value.checked_mul(8)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(value)
+}
+
+fn tar_text(field: &[u8]) -> Option<&str> {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    std::str::from_utf8(&field[..end]).ok()
+}
+
+fn tar_entry_path(block: &[u8; TAR_BLOCK_BYTES]) -> Option<String> {
+    let name = tar_text(&block[..100])?;
+    let prefix = tar_text(&block[345..500])?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    })
+}
+
+fn parse_toml_basic_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    let rest = value.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    if rest[..end].contains('\\') {
+        return None;
+    }
+    let trailing = rest[end + 1..].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    Some(rest[..end].to_owned())
+}
+
+fn set_manifest_field(
+    field: &mut Option<String>,
+    value: String,
+    name: &str,
+) -> std::result::Result<(), String> {
+    if field.is_some() {
+        return Err(format!("duplicate package.{name}"));
+    }
+    *field = Some(value);
+    Ok(())
+}
+
+/// Reads `package.id` and `package.version` from the `[package]` table. This is
+/// deliberately a tiny TOML subset: only double-quoted strings without escapes
+/// are accepted, and unknown keys and tables are ignored.
+fn manifest_package_identity(manifest: &str) -> std::result::Result<(String, String), String> {
+    let mut section = "";
+    let mut package_id = None;
+    let mut version = None;
+    for (index, raw) in manifest.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let end = rest
+                .find(']')
+                .ok_or_else(|| format!("line {line_number}: unterminated table header"))?;
+            section = rest[..end].trim();
+            continue;
+        }
+        if section != "package" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("line {line_number}: expected key = value"));
+        };
+        let value = parse_toml_basic_string(value)
+            .ok_or_else(|| format!("line {line_number}: expected a double-quoted string"))?;
+        match key.trim() {
+            "id" => set_manifest_field(&mut package_id, value, "id")?,
+            "version" => set_manifest_field(&mut version, value, "version")?,
+            _ => {}
+        }
+    }
+    let package_id = package_id.ok_or("missing package.id")?;
+    let version = version.ok_or("missing package.version")?;
+    Ok((package_id, version))
+}
+
+/// Sequential file reader that hashes exactly the bytes it consumes.
+struct DigestReader<'a> {
+    file: fs::File,
+    hasher: Sha256,
+    position: u64,
+    length: u64,
+    path: &'a Path,
+}
+
+impl<'a> DigestReader<'a> {
+    fn new(file: fs::File, length: u64, path: &'a Path) -> Self {
+        Self {
+            file,
+            hasher: Sha256::new(),
+            position: 0,
+            length,
+            path,
+        }
+    }
+
+    fn read_exact(&mut self, buffer: &mut [u8]) -> Result<()> {
+        match self.file.read_exact(buffer) {
+            Ok(()) => {
+                let length = buffer.len();
+                self.hasher.update(buffer);
+                self.position += length as u64;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(package_invalid(self.path, "package is truncated"))
+            }
+            Err(error) => Err(file_failure(self.path, error)),
+        }
+    }
+
+    fn skip(&mut self, mut remaining: u64) -> Result<()> {
+        let mut buffer = [0u8; 8192];
+        while remaining > 0 {
+            let chunk = remaining.min(buffer.len() as u64) as usize;
+            self.read_exact(&mut buffer[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<[u8; 32]> {
+        if self.position != self.length {
+            return Err(package_invalid(self.path, "package was not fully read"));
+        }
+        Ok(self.hasher.finalize().into())
+    }
+}
+
+/// Validates the MPKG v1 container, finds `manifest.toml` in the ustar stream
+/// and returns its package identity together with the SHA-256 of the file.
+fn inspect_local_package(path: &Path) -> Result<LocalPackage> {
+    let file = fs::File::open(path).map_err(|error| file_failure(path, error))?;
+    let length = file
+        .metadata()
+        .map_err(|error| file_failure(path, error))?
+        .len();
+    if length <= (MPKG_HEADER_BYTES + TAR_BLOCK_BYTES) as u64 || length > MAX_LOCAL_PACKAGE_BYTES {
+        return Err(package_invalid(
+            path,
+            "package size is outside the supported range",
+        ));
+    }
+    let mut reader = DigestReader::new(file, length, path);
+    let mut header = [0u8; MPKG_HEADER_BYTES];
+    reader.read_exact(&mut header)?;
+    if &header[..4] != b"MPKG" {
+        return Err(package_invalid(path, "not an MPKG container"));
+    }
+    let major = u16::from_le_bytes([header[4], header[5]]);
+    let header_size = u16::from_le_bytes([header[8], header[9]]);
+    let compression = header[10];
+    let flags = header[11];
+    let tar_length = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    if major != 1
+        || header_size != MPKG_HEADER_BYTES as u16
+        || compression != 0
+        || flags != 0
+        || header[20..].iter().any(|byte| *byte != 0)
+    {
+        return Err(package_invalid(path, "unsupported MPKG header"));
+    }
+    if MPKG_HEADER_BYTES as u64 + tar_length != length {
+        return Err(package_invalid(
+            path,
+            "MPKG tar stream length does not match the file",
+        ));
+    }
+
+    let mut remaining = tar_length;
+    let mut manifest = None;
+    while remaining > 0 {
+        if remaining < TAR_BLOCK_BYTES as u64 {
+            return Err(package_invalid(path, "truncated tar block"));
+        }
+        let mut block = [0u8; TAR_BLOCK_BYTES];
+        reader.read_exact(&mut block)?;
+        remaining -= TAR_BLOCK_BYTES as u64;
+        if block.iter().all(|byte| *byte == 0) {
+            reader.skip(remaining)?;
+            remaining = 0;
+            break;
+        }
+        let size = parse_tar_octal(&block[124..136])
+            .ok_or_else(|| package_invalid(path, "invalid tar entry size"))?;
+        let padded = size
+            .checked_add(TAR_BLOCK_BYTES as u64 - 1)
+            .map(|value| value & !(TAR_BLOCK_BYTES as u64 - 1))
+            .ok_or_else(|| package_invalid(path, "tar entry is too large"))?;
+        if padded > remaining {
+            return Err(package_invalid(path, "tar entry exceeds the stream"));
+        }
+        let name = tar_entry_path(&block)
+            .ok_or_else(|| package_invalid(path, "invalid tar entry name"))?;
+        if name == "manifest.toml" {
+            if !matches!(block[156], 0 | b'0') {
+                return Err(package_invalid(path, "manifest.toml is not a regular file"));
+            }
+            if manifest.is_some() {
+                return Err(package_invalid(path, "duplicate manifest.toml"));
+            }
+            if size == 0 || size > MAX_MANIFEST_BYTES {
+                return Err(package_invalid(path, "manifest.toml size is invalid"));
+            }
+            let mut bytes = vec![0u8; size as usize];
+            reader.read_exact(&mut bytes)?;
+            reader.skip(padded - size)?;
+            manifest = Some(bytes);
+        } else {
+            reader.skip(padded)?;
+        }
+        remaining -= padded;
+    }
+    let digest = reader.finish()?;
+    let manifest = manifest.ok_or_else(|| package_invalid(path, "package has no manifest.toml"))?;
+    let manifest = std::str::from_utf8(&manifest)
+        .map_err(|_| package_invalid(path, "manifest.toml is not valid UTF-8"))?;
+    let (package_id, version) = manifest_package_identity(manifest)
+        .map_err(|message| package_invalid(path, &format!("manifest.toml: {message}")))?;
+    if !valid_package_id(&package_id) {
+        return Err(package_invalid(path, "manifest package.id is invalid"));
+    }
+    if !valid_version(&version) {
+        return Err(package_invalid(path, "manifest package.version is invalid"));
+    }
+    Ok(LocalPackage {
+        package_id,
+        version,
+        digest,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,7 +1735,6 @@ fn http_download(url: &str, path: &Path, expected_size: u64) -> Result<[u8; 32]>
 }
 
 fn download_ranges(url: &str, path: &Path, expected_size: u64) -> Result<[u8; 32]> {
-    let _ = fs::remove_file(path);
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1561,8 +1851,12 @@ fn install_remote(
     mutation: Mutation,
     package_id: &str,
     requested_version: Option<&str>,
+    allow_downgrade: bool,
 ) -> Result<()> {
     let (repository, version) = select_release(package_id, requested_version)?;
+    if mutation.is_update() {
+        ensure_not_downgrade(package_id, &version, allow_downgrade)?;
+    }
     let tag = format!("v{version}");
     let asset = asset_name(package_id, &version);
     let release_bytes = http_get_bytes(
@@ -1619,6 +1913,10 @@ enum Mutation {
 }
 
 impl Mutation {
+    fn is_update(self) -> bool {
+        matches!(self, Self::Update)
+    }
+
     fn present_participle(self) -> &'static str {
         match self {
             Self::Install => "Installing",
@@ -1890,7 +2188,30 @@ fn looks_like_path(subject: &str) -> bool {
         || Path::new(subject).is_file()
 }
 
-fn command_mutate(mutation: Mutation, subject: &str) -> Result<()> {
+/// Refuses an implicit downgrade of an installed package. An explicitly
+/// requested older version still needs `--allow-downgrade`.
+fn ensure_not_downgrade(package_id: &str, candidate: &str, allow_downgrade: bool) -> Result<()> {
+    if allow_downgrade {
+        return Ok(());
+    }
+    let installed = mochios_package_client::installed()
+        .map_err(|error| package_failure("cannot read installed packages", error))?;
+    let Some(current) = installed
+        .iter()
+        .find(|package| package.package_id == package_id)
+    else {
+        return Ok(());
+    };
+    if compare_versions(candidate, &current.version) == Ordering::Less {
+        return Err(Failure::refused(format!(
+            "{package_id} {candidate} is older than the installed {}; pass --allow-downgrade to proceed",
+            current.version
+        )));
+    }
+    Ok(())
+}
+
+fn command_mutate(mutation: Mutation, subject: &str, allow_downgrade: bool) -> Result<()> {
     if looks_like_path(subject) {
         let path = absolute_package_path(Path::new(subject))
             .map_err(|error| Failure::argument(format!("cannot resolve {subject:?}: {error}")))?;
@@ -1900,13 +2221,24 @@ fn command_mutate(mutation: Mutation, subject: &str) -> Result<()> {
                 path.display()
             )));
         }
+        let package = inspect_local_package(&path)?;
+        if mutation.is_update() {
+            ensure_not_downgrade(&package.package_id, &package.version, allow_downgrade)?;
+        }
         let path = path
             .to_str()
             .ok_or_else(|| Failure::argument("package path must be valid UTF-8"))?;
-        return mutation.commit(path, None);
+        return mutation.commit(
+            path,
+            Some(mochios_package_client::Expected {
+                package_id: &package.package_id,
+                version: &package.version,
+                source_digest: package.digest,
+            }),
+        );
     }
     let (package_id, version) = parse_package_subject(subject)?;
-    install_remote(mutation, &package_id, version.as_deref())
+    install_remote(mutation, &package_id, version.as_deref(), allow_downgrade)
 }
 
 fn command_remove(package_id: &str) -> Result<()> {
@@ -1982,11 +2314,24 @@ fn run() -> Result<()> {
         }
         "install" => {
             let (positionals, _) = parse_arguments(rest, 1, false)?;
-            command_mutate(Mutation::Install, &positionals[0])
+            command_mutate(Mutation::Install, &positionals[0], false)
         }
         "update" => {
-            let (positionals, _) = parse_arguments(rest, 1, false)?;
-            command_mutate(Mutation::Update, &positionals[0])
+            let mut allow_downgrade = false;
+            let mut positionals = Vec::new();
+            for argument in rest {
+                match argument.as_str() {
+                    "--allow-downgrade" => allow_downgrade = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(Failure::argument(format!("unknown option {flag:?}")));
+                    }
+                    value => positionals.push(value.to_owned()),
+                }
+            }
+            if positionals.len() != 1 {
+                return Err(Failure::argument(USAGE));
+            }
+            command_mutate(Mutation::Update, &positionals[0], allow_downgrade)
         }
         "remove" => {
             let (positionals, _) = parse_arguments(rest, 1, false)?;
@@ -2276,10 +2621,88 @@ mod tests {
             "org.mochios.hello-1.2.0-x86_64.mpkg"
         );
         assert_eq!(
-            temporary_package_path("org.mochios.hello", "1.2.0"),
-            PathBuf::from("/tmp/pkg-org.mochios.hello-1.2.0.mpkg")
+            temporary_package_name("org.mochios.hello", "1.2.0", 42, 7),
+            "/tmp/pkg-org.mochios.hello-1.2.0-42-7.mpkg"
+        );
+        assert_ne!(
+            temporary_package_name("org.mochios.hello", "1.2.0", 42, 7),
+            temporary_package_name("org.mochios.hello", "1.2.0", 42, 8)
         );
         assert_eq!(safe_component("a/../b"), "a_.._b");
+    }
+
+    #[test]
+    fn tar_octal_fields_are_strict() {
+        assert_eq!(parse_tar_octal(b"00000000144\0"), Some(100));
+        assert_eq!(parse_tar_octal(b"0\0"), Some(0));
+        assert_eq!(parse_tar_octal(b"\0"), Some(0));
+        assert_eq!(parse_tar_octal(b"9\0"), None);
+        assert_eq!(parse_tar_octal(b"18"), None);
+    }
+
+    #[test]
+    fn manifest_identity_uses_only_the_package_table() {
+        let manifest = "[package]\nid = \"org.mochios.hello\" # comment\nname = \"hello\"\nversion = \"1.2.0\"\n\n[build]\nid = \"ignored\"\n";
+        assert_eq!(
+            manifest_package_identity(manifest).unwrap(),
+            (String::from("org.mochios.hello"), String::from("1.2.0"))
+        );
+        assert!(manifest_package_identity("[package]\nid = \"a\"\nid = \"b\"\n").is_err());
+        assert!(manifest_package_identity("id = \"outside\"\n").is_err());
+        assert!(manifest_package_identity("[package]\nid = \"escaped\\\"\"\n").is_err());
+        assert!(manifest_package_identity("[package]\nid = \"only\"\n").is_err());
+    }
+
+    fn tar_block(name: &str, size: usize, typeflag: u8) -> [u8; TAR_BLOCK_BYTES] {
+        let mut block = [0u8; TAR_BLOCK_BYTES];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        let size_field = format!("{size:011o}\0");
+        block[124..136].copy_from_slice(size_field.as_bytes());
+        block[156] = typeflag;
+        block
+    }
+
+    #[test]
+    fn local_mpkg_manifest_is_read_and_the_file_is_hashed() {
+        let manifest =
+            b"[package]\nid = \"org.mochios.hello\"\nname = \"hello\"\nversion = \"1.2.0\"\n";
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&tar_block("manifest.toml", manifest.len(), b'0'));
+        tar.extend_from_slice(manifest);
+        tar.resize(tar.len().div_ceil(TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES, 0);
+        tar.extend_from_slice(&[0u8; 2 * TAR_BLOCK_BYTES]);
+        let mut package = Vec::new();
+        package.extend_from_slice(b"MPKG");
+        package.extend_from_slice(&1u16.to_le_bytes());
+        package.extend_from_slice(&0u16.to_le_bytes());
+        package.extend_from_slice(&(MPKG_HEADER_BYTES as u16).to_le_bytes());
+        package.push(0);
+        package.push(0);
+        package.extend_from_slice(&(tar.len() as u64).to_le_bytes());
+        package.extend_from_slice(&[0u8; 12]);
+        package.extend_from_slice(&tar);
+
+        let path = std::env::temp_dir().join(format!(
+            "mochios-pkg-inspect-test-{}.mpkg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &package).unwrap();
+        let inspected = inspect_local_package(&path);
+        std::fs::remove_file(&path).unwrap();
+        let inspected = inspected.unwrap();
+        assert_eq!(inspected.package_id, "org.mochios.hello");
+        assert_eq!(inspected.version, "1.2.0");
+        let expected: [u8; 32] = Sha256::digest(&package).into();
+        assert_eq!(inspected.digest, expected);
+
+        let path = std::env::temp_dir().join(format!(
+            "mochios-pkg-inspect-invalid-test-{}.mpkg",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"not a package").unwrap();
+        let inspected = inspect_local_package(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(inspected.is_err());
     }
 
     #[test]
