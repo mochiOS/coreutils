@@ -585,7 +585,6 @@ fn inspect_local_package(path: &Path) -> Result<LocalPackage> {
         remaining -= TAR_BLOCK_BYTES as u64;
         if block.iter().all(|byte| *byte == 0) {
             reader.skip(remaining)?;
-            remaining = 0;
             break;
         }
         let size = parse_tar_octal(&block[124..136])
