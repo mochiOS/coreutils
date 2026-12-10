@@ -41,7 +41,7 @@ usage: pkg <command> [options]
   pkg list [--json]
   pkg search <query> [--json]
   pkg info <package-id>
-  pkg install <path.mpkg | package-id[@version]>
+  pkg install [--allow-downgrade] <path.mpkg | package-id[@version]>
   pkg update [--allow-downgrade] <path.mpkg | package-id[@version]>
   pkg remove <package-id>";
 
@@ -189,15 +189,16 @@ fn valid_package_id(value: &str) -> bool {
 }
 
 fn valid_version(value: &str) -> bool {
+    // Kept identical to `mpack project`'s validation: the producer must not
+    // create a version that the client rejects (and vice versa).
     !value.is_empty()
         && value.len() <= 128
         && value
             .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_digit())
-        && value
-            .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'))
+        && value != "."
+        && value != ".."
+        && !value.contains("..")
 }
 
 fn valid_sha256_hex(value: &str) -> bool {
@@ -552,11 +553,13 @@ fn inspect_local_package(path: &Path) -> Result<LocalPackage> {
         return Err(package_invalid(path, "not an MPKG container"));
     }
     let major = u16::from_le_bytes([header[4], header[5]]);
+    let minor = u16::from_le_bytes([header[6], header[7]]);
     let header_size = u16::from_le_bytes([header[8], header[9]]);
     let compression = header[10];
     let flags = header[11];
     let tar_length = u64::from_le_bytes(header[12..20].try_into().unwrap());
     if major != 1
+        || minor != 0
         || header_size != MPKG_HEADER_BYTES as u16
         || compression != 0
         || flags != 0
@@ -783,7 +786,9 @@ fn version_key(version: &str) -> Option<(Vec<u64>, Option<&str>)> {
 }
 
 /// Orders versions like the App Store: numeric components first, then a
-/// release suffix (no suffix) after a pre-release suffix.
+/// release suffix (no suffix) after a pre-release suffix. This is best effort:
+/// when either side has a non-numeric component the comparison falls back to
+/// lexicographic order.
 fn compare_versions(left: &str, right: &str) -> Ordering {
     let (Some((mut left_numbers, left_suffix)), Some((mut right_numbers, right_suffix))) =
         (version_key(left), version_key(right))
@@ -1854,9 +1859,9 @@ fn install_remote(
     allow_downgrade: bool,
 ) -> Result<()> {
     let (repository, version) = select_release(package_id, requested_version)?;
-    if mutation.is_update() {
-        ensure_not_downgrade(package_id, &version, allow_downgrade)?;
-    }
+    // Install and Update both target an existing package, so both are guarded
+    // against an implicit downgrade.
+    ensure_not_downgrade(package_id, &version, allow_downgrade)?;
     let tag = format!("v{version}");
     let asset = asset_name(package_id, &version);
     let release_bytes = http_get_bytes(
@@ -1913,10 +1918,6 @@ enum Mutation {
 }
 
 impl Mutation {
-    fn is_update(self) -> bool {
-        matches!(self, Self::Update)
-    }
-
     fn present_participle(self) -> &'static str {
         match self {
             Self::Install => "Installing",
@@ -2188,8 +2189,10 @@ fn looks_like_path(subject: &str) -> bool {
         || Path::new(subject).is_file()
 }
 
-/// Refuses an implicit downgrade of an installed package. An explicitly
-/// requested older version still needs `--allow-downgrade`.
+/// Refuses an implicit downgrade of an installed package. Applies to both
+/// `install` and `update`: `package.service`'s Install semantics for an
+/// already-installed package are not documented here, so an explicit
+/// `--allow-downgrade` is required either way.
 fn ensure_not_downgrade(package_id: &str, candidate: &str, allow_downgrade: bool) -> Result<()> {
     if allow_downgrade {
         return Ok(());
@@ -2222,9 +2225,7 @@ fn command_mutate(mutation: Mutation, subject: &str, allow_downgrade: bool) -> R
             )));
         }
         let package = inspect_local_package(&path)?;
-        if mutation.is_update() {
-            ensure_not_downgrade(&package.package_id, &package.version, allow_downgrade)?;
-        }
+        ensure_not_downgrade(&package.package_id, &package.version, allow_downgrade)?;
         let path = path
             .to_str()
             .ok_or_else(|| Failure::argument("package path must be valid UTF-8"))?;
@@ -2283,6 +2284,24 @@ fn parse_arguments(
     Ok((positionals, json))
 }
 
+fn parse_mutation_arguments(arguments: &[String]) -> Result<(String, bool)> {
+    let mut allow_downgrade = false;
+    let mut positionals = Vec::new();
+    for argument in arguments {
+        match argument.as_str() {
+            "--allow-downgrade" => allow_downgrade = true,
+            flag if flag.starts_with('-') => {
+                return Err(Failure::argument(format!("unknown option {flag:?}")));
+            }
+            value => positionals.push(value.to_owned()),
+        }
+    }
+    if positionals.len() != 1 {
+        return Err(Failure::argument(USAGE));
+    }
+    Ok((positionals.remove(0), allow_downgrade))
+}
+
 fn run() -> Result<()> {
     let arguments = coreutils::args()
         .into_iter()
@@ -2313,25 +2332,12 @@ fn run() -> Result<()> {
             command_info(&positionals[0])
         }
         "install" => {
-            let (positionals, _) = parse_arguments(rest, 1, false)?;
-            command_mutate(Mutation::Install, &positionals[0], false)
+            let (subject, allow_downgrade) = parse_mutation_arguments(rest)?;
+            command_mutate(Mutation::Install, &subject, allow_downgrade)
         }
         "update" => {
-            let mut allow_downgrade = false;
-            let mut positionals = Vec::new();
-            for argument in rest {
-                match argument.as_str() {
-                    "--allow-downgrade" => allow_downgrade = true,
-                    flag if flag.starts_with('-') => {
-                        return Err(Failure::argument(format!("unknown option {flag:?}")));
-                    }
-                    value => positionals.push(value.to_owned()),
-                }
-            }
-            if positionals.len() != 1 {
-                return Err(Failure::argument(USAGE));
-            }
-            command_mutate(Mutation::Update, &positionals[0], allow_downgrade)
+            let (subject, allow_downgrade) = parse_mutation_arguments(rest)?;
+            command_mutate(Mutation::Update, &subject, allow_downgrade)
         }
         "remove" => {
             let (positionals, _) = parse_arguments(rest, 1, false)?;
@@ -2461,6 +2467,18 @@ mod tests {
             resolve_url("https://github.com/o/r/releases.atom", "../../../../x"),
             None
         );
+    }
+
+    #[test]
+    fn versions_follow_the_shared_package_rule() {
+        for valid in ["1.2.3", "dev", "v1.2.0", "1.0.0-beta.1+build", "snapshot_1"] {
+            assert!(valid_version(valid), "{valid:?} must be accepted");
+        }
+        for invalid in ["", ".", "..", "1..0", "1.0/2", "1 0", "a\\b"] {
+            assert!(!valid_version(invalid), "{invalid:?} must be rejected");
+        }
+        assert!(valid_version(&"1".repeat(128)));
+        assert!(!valid_version(&"1".repeat(129)));
     }
 
     #[test]
@@ -2694,6 +2712,18 @@ mod tests {
         assert_eq!(inspected.version, "1.2.0");
         let expected: [u8; 32] = Sha256::digest(&package).into();
         assert_eq!(inspected.digest, expected);
+
+        // msign rejects any MPKG v1 header with a non-zero minor version.
+        let mut unsupported = package.clone();
+        unsupported[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "mochios-pkg-inspect-minor-test-{}.mpkg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &unsupported).unwrap();
+        let inspected = inspect_local_package(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(inspected.is_err());
 
         let path = std::env::temp_dir().join(format!(
             "mochios-pkg-inspect-invalid-test-{}.mpkg",
