@@ -118,6 +118,23 @@ requires = [
 ]
 
 [[binary]]
+path = "/bin/pkg"
+capability_profile = "coreutils.pkg"
+kind = "application"
+requires = [
+    "fs.read.all",
+    "fs.write.tmp",
+    "ipc.client",
+    "net.connect",
+    "net.tls.connect",
+    "net.http.request",
+    "package.inspect",
+    "package.install",
+    "package.remove",
+    "package.update",
+]
+
+[[binary]]
 path = "/bin/net"
 capability_profile = "coreutils.net"
 kind = "application"

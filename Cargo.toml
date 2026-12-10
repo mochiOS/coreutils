@@ -21,6 +21,7 @@ mochios-posix-client = { git = "https://github.com/mochiOS/syscalls", package = 
 mochios-posix-protocol = { git = "https://github.com/mochiOS/syscalls", package = "mochios-posix-protocol" }
 mochios-test-support = { git = "https://github.com/mochiOS/syscalls" }
 mochios-elf-signature = { git = "https://github.com/mochiOS/syscalls" }
+sha2 = "0.10"
 
 [lib]
 path = "src/lib.rs"

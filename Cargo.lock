@@ -54,6 +54,7 @@ dependencies = [
  "mochios-test-support",
  "mochios-user-database",
  "mochios-user-protocol",
+ "sha2",
 ]
 
 [[package]]
