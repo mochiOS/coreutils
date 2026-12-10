@@ -110,6 +110,13 @@
       "when": {}
     },
     {
+      "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/pkg",
+      "area": "system",
+      "destination": "bin/pkg",
+      "mode": 493,
+      "when": {}
+    },
+    {
       "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/net",
       "area": "system",
       "destination": "bin/net",
