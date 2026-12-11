@@ -492,7 +492,7 @@ mod native {
         )?;
         for class in [2, 3] {
             let request =
-                p::capability::encode_resolve_execution_security_request(class, "/bin/true")
+                p::capability::encode_resolve_execution_security_request(class, "/system/bin/true")
                     .map_err(error)?;
             let mut reply = [0; 1024];
             let mut returned = p::ipc::IpcObjectHandles::default();
@@ -711,9 +711,7 @@ mod native {
     }
 
     fn pkg(arguments: &[&str]) -> Result<PkgOutput, String> {
-        // Coreutils manifests declare the /bin namespace; the binaries are
-        // mounted there for runtime lookups.
-        run_captured("/bin/pkg", arguments)
+        run_captured("/system/bin/pkg", arguments)
     }
 
     fn tail(text: &str, limit: usize) -> String {

@@ -6,7 +6,7 @@ version = "0.1.0"
 vendor = "mochiOS Project"
 
 [[binary]]
-path = "/bin/os-test"
+path = "/system/bin/os-test"
 kind = "application"
 requires = [
     "fs.read.all",
@@ -18,42 +18,37 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/echo"
-capability_profile = "coreutils.echo"
+path = "/system/bin/echo"
 kind = "application"
 
 [[binary]]
-path = "/bin/ls"
-capability_profile = "coreutils.ls"
+path = "/system/bin/ls"
 kind = "application"
 requires = [
     "fs.read.all",
 ]
 
 [[binary]]
-path = "/bin/pwd"
-capability_profile = "coreutils.pwd"
+path = "/system/bin/pwd"
 kind = "application"
 
 [[binary]]
-path = "/bin/true"
+path = "/system/bin/true"
 kind = "application"
 
 [[binary]]
-path = "/bin/false"
+path = "/system/bin/false"
 kind = "application"
 
 [[binary]]
-path = "/bin/cat"
-capability_profile = "coreutils.cat"
+path = "/system/bin/cat"
 kind = "application"
 requires = [
     "fs.read.all",
 ]
 
 [[binary]]
-path = "/bin/touch"
-capability_profile = "coreutils.touch"
+path = "/system/bin/touch"
 kind = "application"
 requires = [
     "fs.write.tmp",
@@ -61,8 +56,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/rm"
-capability_profile = "coreutils.rm"
+path = "/system/bin/rm"
 kind = "application"
 requires = [
     "fs.write.tmp",
@@ -70,13 +64,11 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/id"
-capability_profile = "coreutils.id"
+path = "/system/bin/id"
 kind = "application"
 
 [[binary]]
-path = "/bin/userlist"
-capability_profile = "coreutils.userlist"
+path = "/system/bin/userlist"
 kind = "application"
 requires = [
     "ipc.client",
@@ -84,8 +76,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/useradd"
-capability_profile = "coreutils.useradd"
+path = "/system/bin/useradd"
 kind = "application"
 requires = [
     "ipc.client",
@@ -95,8 +86,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/userdel"
-capability_profile = "coreutils.userdel"
+path = "/system/bin/userdel"
 kind = "application"
 requires = [
     "ipc.client",
@@ -106,8 +96,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/mpk"
-capability_profile = "coreutils.mpk"
+path = "/system/bin/mpk"
 kind = "application"
 requires = [
     "fs.read.all",
@@ -118,8 +107,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/pkg"
-capability_profile = "coreutils.pkg"
+path = "/system/bin/pkg"
 kind = "application"
 requires = [
     "fs.read.all",
@@ -135,8 +123,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/net"
-capability_profile = "coreutils.net"
+path = "/system/bin/net"
 kind = "application"
 requires = [
     "ipc.client",
@@ -146,16 +133,14 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/mperf"
-capability_profile = "coreutils.mperf"
+path = "/system/bin/mperf"
 kind = "application"
 requires = [
     "developer.profile",
 ]
 
 [[binary]]
-path = "/bin/gcc"
-capability_profile = "coreutils.gcc"
+path = "/system/bin/gcc"
 kind = "application"
 requires = [
     "fs.read.all",
@@ -165,8 +150,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/test_gui"
-capability_profile = "coreutils.test_gui"
+path = "/system/bin/test_gui"
 kind = "application"
 requires = [
     "ipc.client",
@@ -175,8 +159,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/test_app"
-capability_profile = "coreutils.test_app"
+path = "/system/bin/test_app"
 kind = "application"
 requires = [
     "ipc.client",
@@ -185,8 +168,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/test_desktop"
-capability_profile = "coreutils.test_desktop"
+path = "/system/bin/test_desktop"
 kind = "application"
 requires = [
     "ipc.client",
@@ -196,8 +178,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/selftest-ext2-write"
-capability_profile = "coreutils.selftest-ext2-write"
+path = "/system/bin/selftest-ext2-write"
 kind = "application"
 requires = [
     "fs.read.tmp",
@@ -205,8 +186,7 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/selftest-system-layout"
-capability_profile = "coreutils.selftest-system-layout"
+path = "/system/bin/selftest-system-layout"
 kind = "application"
 requires = [
     "fs.read.all",
@@ -214,6 +194,6 @@ requires = [
 ]
 
 [[binary]]
-path = "/bin/sudo"
+path = "/system/bin/sudo"
 kind = "application"
 requires = ["ipc.client", "process.spawn", "fs.read.all"]
