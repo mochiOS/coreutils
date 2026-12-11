@@ -45,7 +45,7 @@ usage: pkg <command> [options]
   pkg update [--allow-downgrade] <path.mpkg | package-id[@version]>
   pkg remove <package-id>";
 
-const SYSTEM_REPOSITORIES: &str = "/system/developer/pkg/repositories.conf";
+const SYSTEM_REPOSITORIES: &str = "/libraries/mochios-sdk/pkg/repositories.conf";
 const DEFAULT_BASE_URL: &str = "https://github.com";
 const PACKAGE_ARCHITECTURE: &str = "x86_64";
 const PACKAGE_ABI: &str = "mochios-1";
@@ -2034,7 +2034,7 @@ fn command_search(query: &str, json: bool) -> Result<()> {
     let repositories = repositories()?;
     if repositories.is_empty() {
         return Err(Failure::not_found(
-            "no package repositories are configured; see /system/developer/pkg/repositories.conf",
+            "no package repositories are configured; see /libraries/mochios-sdk/pkg/repositories.conf",
         ));
     }
     let installed = mochios_package_client::installed()
