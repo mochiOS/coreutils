@@ -193,6 +193,7 @@ fn package_state(json: &str, package_id: &str) -> Result<Option<(String, bool)>,
 
 #[cfg(target_os = "mochios")]
 mod native {
+    use super::{Plan, package_state};
     use mochi_user_platform as p;
     use mochios_test_support::{Case, Reporter, TestResult, require, run_suite};
     use std::{
