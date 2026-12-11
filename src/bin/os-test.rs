@@ -8,35 +8,193 @@ fn main() {
 
 #[cfg(target_os = "mochios")]
 fn main() {
-    use mochios_test_support::{Reporter, run_case, run_suite};
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [flag, id] if flag == "--case" => run_case(native::CASES, id),
-        [run_id] => (|| {
-            let mut reporter = Reporter::new(native::ReportWriter::default(), run_id)
-                .map_err(|e| e.to_string())?;
-            let status = run_suite(native::CASES, &mut reporter)
-                .map(|passed| if passed { 0 } else { 1 })
-                .map_err(|e| e.to_string())?;
-            native::finish_report(run_id, status).map_err(|e| e.to_string())?;
-            Ok::<_, String>(status)
-        })()
-        .unwrap_or_else(|e| {
-            eprintln!("os-test: {e}");
-            1
-        }),
+        [flag, id] if flag == "--case" => native::run_one(id),
+        [flag] if flag == "--autorun" => native::run_autorun(),
+        [run_id, selected @ ..] => native::run_report(run_id, selected),
         _ => {
-            eprintln!("usage: os-test RUN_ID");
+            eprintln!(
+                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID"
+            );
             2
         }
     };
     std::process::exit(result);
 }
 
+/// Injected test plan shared by the host driver and the guest case. It is a
+/// line-oriented `key=value` file: the host writes it into the Data partition
+/// before boot, so no interactive input is needed.
+struct Plan {
+    values: std::collections::BTreeMap<String, String>,
+}
+
+impl Plan {
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut values = std::collections::BTreeMap::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| format!("plan line {}: expected key=value", index + 1))?;
+            let (key, value) = (key.trim(), value.trim());
+            if key.is_empty()
+                || value.is_empty()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            {
+                return Err(format!("plan line {}: invalid entry", index + 1));
+            }
+            if values.insert(key.to_string(), value.to_string()).is_some() {
+                return Err(format!("plan line {}: duplicate key {key}", index + 1));
+            }
+        }
+        Ok(Self { values })
+    }
+
+    fn required(&self, key: &str) -> Result<&str, String> {
+        self.values
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| format!("plan is missing {key}"))
+    }
+
+    fn cases(&self) -> Result<Vec<String>, String> {
+        let mut cases = Vec::new();
+        for id in self.required("cases")?.split(',') {
+            let id = id.trim();
+            if id.is_empty()
+                || id.len() > 64
+                || !id.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'.'
+                        || byte == b'-'
+                })
+            {
+                return Err(format!("plan has an invalid case id: {id:?}"));
+            }
+            if cases.iter().any(|existing| existing == id) {
+                return Err(format!("plan repeats case {id}"));
+            }
+            cases.push(id.to_string());
+        }
+        if cases.is_empty() {
+            return Err("plan selects no cases".into());
+        }
+        Ok(cases)
+    }
+}
+
+/// Flat JSON objects printed by `pkg list --json`. The output is an array of
+/// objects with string/bool fields only; we still track strings and braces so a
+/// malformed or truncated listing is an error instead of "not installed".
+fn json_objects(json: &str) -> Result<Vec<&str>, String> {
+    let mut objects = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in json.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    start = index;
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced JSON object".to_string())?;
+                if depth == 0 {
+                    objects.push(&json[start..=index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_string {
+        return Err("incomplete JSON listing".into());
+    }
+    Ok(objects)
+}
+
+fn json_string_field(object: &str, name: &str) -> Option<String> {
+    let needle = format!("\"{name}\":");
+    let start = object.find(&needle)? + needle.len();
+    let rest = object[start..].trim_start();
+    let quoted = rest.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut escaped = false;
+    for character in quoted.chars() {
+        if escaped {
+            value.push(match character {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => return None,
+                other => other,
+            });
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            return Some(value);
+        } else {
+            value.push(character);
+        }
+    }
+    None
+}
+
+fn json_bool_field(object: &str, name: &str) -> Option<bool> {
+    let needle = format!("\"{name}\":");
+    let start = object.find(&needle)? + needle.len();
+    let rest = object[start..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `(version, installed)` for one package ID, or `None` when it is absent.
+fn package_state(json: &str, package_id: &str) -> Result<Option<(String, bool)>, String> {
+    for object in json_objects(json)? {
+        if json_string_field(object, "package_id").as_deref() == Some(package_id) {
+            let version = json_string_field(object, "version")
+                .ok_or_else(|| "package entry has no version".to_string())?;
+            let installed = json_bool_field(object, "installed")
+                .ok_or_else(|| "package entry has no installed flag".to_string())?;
+            return Ok(Some((version, installed)));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(target_os = "mochios")]
 mod native {
     use mochi_user_platform as p;
-    use mochios_test_support::{Case, TestResult, require};
+    use mochios_test_support::{Case, Reporter, TestResult, require, run_suite};
     use std::{
         fs,
         io::{self, Read, Seek, SeekFrom, Write},
@@ -119,6 +277,21 @@ mod native {
             run: signed_image,
         },
     ];
+
+    /// Cases that need the host-injected inbox. They are not part of the
+    /// default inventory, so a normal KVM run is unchanged.
+    const AUTORUN_CASES: &[Case] = &[Case {
+        id: "package.distribution",
+        timeout_seconds: 300,
+        run: package_distribution,
+    }];
+
+    pub fn run_one(id: &str) -> i32 {
+        if let Some(case) = AUTORUN_CASES.iter().find(|case| case.id == id) {
+            return mochios_test_support::run_case(core::slice::from_ref(case), id);
+        }
+        mochios_test_support::run_case(CASES, id)
+    }
     fn error(e: impl std::fmt::Debug) -> String {
         format!("{e:?}")
     }
@@ -411,5 +584,323 @@ mod native {
             "changed signed image was authorized",
         )?;
         require(authorize(&unsigned)? == 13, "unsigned image was authorized")
+    }
+
+    // ------------------------------------------------------------------
+    // Injected package-distribution E2E
+    // ------------------------------------------------------------------
+
+    /// The host driver writes this file into the Data partition before boot.
+    const AUTORUN_PLAN: &str = "/tmp/test-inbox/plan.conf";
+
+    fn load_plan(path: &str) -> Result<Plan, String> {
+        Plan::parse(
+            &fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?,
+        )
+    }
+
+    fn select_cases(selected: &[String]) -> Result<Vec<Case>, String> {
+        let mut chosen = Vec::new();
+        for id in selected {
+            let case = CASES
+                .iter()
+                .chain(AUTORUN_CASES)
+                .find(|case| case.id == id)
+                .ok_or_else(|| format!("unknown test case: {id}"))?;
+            chosen.push(Case {
+                id: case.id,
+                timeout_seconds: case.timeout_seconds,
+                run: case.run,
+            });
+        }
+        if chosen.is_empty() {
+            for case in CASES {
+                chosen.push(Case {
+                    id: case.id,
+                    timeout_seconds: case.timeout_seconds,
+                    run: case.run,
+                });
+            }
+        }
+        Ok(chosen)
+    }
+
+    fn run_report_inner(run_id: &str, selected: &[String]) -> Result<i32, String> {
+        let cases = select_cases(selected)?;
+        let mut reporter =
+            Reporter::new(ReportWriter::default(), run_id).map_err(|error| error.to_string())?;
+        let status = run_suite(&cases, &mut reporter)
+            .map(|passed| if passed { 0 } else { 1 })
+            .map_err(|error| error.to_string())?;
+        finish_report(run_id, status).map_err(|error| error.to_string())?;
+        Ok(status)
+    }
+
+    pub fn run_report(run_id: &str, selected: &[String]) -> i32 {
+        match run_report_inner(run_id, selected) {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("os-test: {error}");
+                1
+            }
+        }
+    }
+
+    pub fn run_autorun() -> i32 {
+        let plan = match load_plan(AUTORUN_PLAN) {
+            Ok(plan) => plan,
+            Err(error) => {
+                eprintln!("os-test: {error}");
+                return 1;
+            }
+        };
+        let cases = match plan.cases() {
+            Ok(cases) => cases,
+            Err(error) => {
+                eprintln!("os-test: {error}");
+                return 1;
+            }
+        };
+        let run_id = match plan.required("run_id") {
+            Ok(run_id) => run_id,
+            Err(error) => {
+                eprintln!("os-test: {error}");
+                return 1;
+            }
+        };
+        run_report(run_id, &cases)
+    }
+
+    struct PkgOutput {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    }
+
+    fn pkg(arguments: &[&str]) -> Result<PkgOutput, String> {
+        let output = Command::new("/system/bin/pkg")
+            .args(arguments)
+            .output()
+            .map_err(|error| format!("cannot run pkg {arguments:?}: {error}"))?;
+        Ok(PkgOutput {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn tail(text: &str, limit: usize) -> String {
+        if text.len() <= limit {
+            return text.to_string();
+        }
+        let mut start = text.len() - limit;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("...{}", &text[start..])
+    }
+
+    fn require_exit(output: &PkgOutput, expected: &[i32], step: &str) -> TestResult {
+        if output.code.is_some_and(|code| expected.contains(&code)) {
+            return Ok(());
+        }
+        Err(format!(
+            "{step}: unexpected exit {:?}; stdout={}; stderr={}",
+            output.code,
+            tail(&output.stdout, 800),
+            tail(&output.stderr, 800)
+        ))
+    }
+
+    fn list_state(id: &str, step: &str) -> Result<Option<(String, bool)>, String> {
+        let listing = pkg(&["list", "--json"])?;
+        require_exit(&listing, &[0], step)?;
+        package_state(&listing.stdout, id)
+    }
+
+    fn require_version(id: &str, version: &str, step: &str) -> TestResult {
+        let state = list_state(id, step)?;
+        require(
+            state
+                .as_ref()
+                .is_some_and(|(installed_version, installed)| {
+                    *installed && installed_version == version
+                }),
+            &format!("{step}: expected {id} {version} installed, observed {state:?}"),
+        )
+    }
+
+    fn require_payload(path: &str, marker: &str, step: &str) -> TestResult {
+        let output = Command::new(path)
+            .output()
+            .map_err(|error| format!("{step}: cannot run {path}: {error}"))?;
+        require(
+            output.status.success(),
+            &format!(
+                "{step}: {path} exited {:?}; stderr={}",
+                output.status.code(),
+                tail(&String::from_utf8_lossy(&output.stderr), 800)
+            ),
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        require(
+            text.contains(marker),
+            &format!(
+                "{step}: {path} output does not contain {marker:?}: {}",
+                tail(&text, 800)
+            ),
+        )
+    }
+
+    /// Install, launch, update, reject a tampered update, and remove one MPKG.
+    /// The inbox is prepared by the host driver; every comparison uses the real
+    /// CLI exit status, the real listing, or the real payload execution.
+    fn package_distribution() -> TestResult {
+        let plan = load_plan(AUTORUN_PLAN)?;
+        let package_id = plan.required("package_id")?;
+        let payload = plan.required("payload")?;
+        let marker = plan.required("launch_marker")?;
+        let (v1, v1_version) = (plan.required("v1")?, plan.required("v1_version")?);
+        let (v2, v2_version) = (plan.required("v2")?, plan.required("v2_version")?);
+        let tampered = plan.required("tampered")?;
+
+        require(
+            list_state(package_id, "pkg list (before)")?.is_none(),
+            "package is already installed before the test",
+        )?;
+
+        let installed = pkg(&["install", v1])?;
+        require_exit(&installed, &[0], "pkg install v1")?;
+        require_version(package_id, v1_version, "after install")?;
+        require_payload(payload, marker, "launch v1")?;
+
+        let updated = pkg(&["update", v2])?;
+        require_exit(&updated, &[0], "pkg update v2")?;
+        require_version(package_id, v2_version, "after update")?;
+        require_payload(payload, marker, "launch v2")?;
+
+        let rejected = pkg(&["update", tampered])?;
+        require(
+            matches!(rejected.code, Some(4 | 5)),
+            &format!(
+                "tampered update was not refused with exit 4/5: {:?}; stdout={}; stderr={}",
+                rejected.code,
+                tail(&rejected.stdout, 800),
+                tail(&rejected.stderr, 800)
+            ),
+        )?;
+        require_version(package_id, v2_version, "after tampered update")?;
+        require_payload(payload, marker, "launch after tampered update")?;
+
+        let removed = pkg(&["remove", package_id])?;
+        require_exit(&removed, &[0], "pkg remove")?;
+        require(
+            list_state(package_id, "pkg list (after remove)")?.is_none(),
+            "package is still listed after removal",
+        )?;
+        require(
+            fs::metadata(payload).is_err(),
+            &format!("payload still exists after removal: {payload}"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &str = "\
+# injected by the host driver
+run_id=00112233445566778899aabbccddeeff
+cases=package.distribution
+package_id=org.mochios.hello
+payload=/bin/hello
+launch_marker=hello from mochiOS
+v1=/tmp/test-inbox/org.mochios.hello-1.0.0-x86_64.mpkg
+v1_version=1.0.0
+v2=/tmp/test-inbox/org.mochios.hello-2.0.0-x86_64.mpkg
+v2_version=2.0.0
+tampered=/tmp/test-inbox/org.mochios.hello-3.0.0-x86_64-tampered.mpkg
+";
+
+    #[test]
+    fn plan_parses_comments_and_values_with_equals() {
+        let plan = Plan::parse("# comment\n\nkey=value=with=equals\n").unwrap();
+        assert_eq!(plan.required("key").unwrap(), "value=with=equals");
+        assert!(plan.required("missing").is_err());
+    }
+
+    #[test]
+    fn plan_rejects_malformed_and_duplicate_entries() {
+        assert!(Plan::parse("no separator\n").is_err());
+        assert!(Plan::parse("Key=value\n").is_err());
+        assert!(Plan::parse("key=\n").is_err());
+        assert!(Plan::parse("key=1\nkey=2\n").is_err());
+    }
+
+    #[test]
+    fn plan_cases_are_unique_and_bounded() {
+        let plan = Plan::parse(PLAN).unwrap();
+        assert_eq!(plan.cases().unwrap(), ["package.distribution"]);
+        for bad in [
+            "cases=",
+            "cases=Upper",
+            "cases=a b",
+            "cases=a,a",
+            "cases=../evil",
+        ] {
+            assert!(
+                Plan::parse(bad).and_then(|plan| plan.cases()).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn package_state_finds_the_entry_and_reports_absence() {
+        let listing = "[\n  {\"package_id\":\"org.mochios.hello\",\"name\":\"hello\",\
+                       \"version\":\"2.0.0\",\"kind\":\"binary\",\"installed\":true,\
+                       \"available\":false,\"source\":\"installed\"}\n]\n";
+        assert_eq!(
+            package_state(listing, "org.mochios.hello").unwrap(),
+            Some(("2.0.0".into(), true))
+        );
+        assert_eq!(package_state(listing, "org.example.other").unwrap(), None);
+        assert_eq!(package_state("[]\n", "org.mochios.hello").unwrap(), None);
+    }
+
+    #[test]
+    fn package_state_rejects_truncated_or_incomplete_listings() {
+        assert!(
+            package_state(
+                "[{\"package_id\":\"org.mochios.hello\"",
+                "org.mochios.hello"
+            )
+            .is_err()
+        );
+        assert!(
+            package_state(
+                "[{\"package_id\":\"org.mochios.hello\"}]",
+                "org.mochios.hello"
+            )
+            .is_err()
+        );
+        assert!(
+            package_state(
+                "[{\"package_id\":\"org.mochios.hello\",\"version\":\"1.0.0\"}]",
+                "org.mochios.hello"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn json_string_fields_decode_escapes() {
+        let object = r#"{"package_id":"org.mochios.hello","name":"a\"b\\c"}"#;
+        assert_eq!(
+            json_string_field(object, "name").as_deref(),
+            Some("a\"b\\c")
+        );
+        assert_eq!(json_string_field(object, "missing"), None);
     }
 }
