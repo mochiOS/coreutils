@@ -64,6 +64,10 @@ impl Plan {
             .ok_or_else(|| format!("plan is missing {key}"))
     }
 
+    fn optional(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
     fn cases(&self) -> Result<Vec<String>, String> {
         let mut cases = Vec::new();
         for id in self.required("cases")?.split(',') {
@@ -678,16 +682,38 @@ mod native {
         stderr: String,
     }
 
-    fn pkg(arguments: &[&str]) -> Result<PkgOutput, String> {
-        let output = Command::new("/system/bin/pkg")
+    /// Run one command with file-backed stdio. Pipes are deliberately avoided:
+    /// the CLI only needs its exit status and text, and regular files keep the
+    /// launch on the same verified path as the other guest cases.
+    fn run_captured(path: &str, arguments: &[&str]) -> Result<PkgOutput, String> {
+        let directory = std::env::temp_dir();
+        let stdout_path = directory.join(format!("mochios-e2e-{}-stdout", std::process::id()));
+        let stderr_path = directory.join(format!("mochios-e2e-{}-stderr", std::process::id()));
+        let stdout = fs::File::create(&stdout_path)
+            .map_err(|error| format!("cannot create {stdout_path:?}: {error}"))?;
+        let stderr = fs::File::create(&stderr_path)
+            .map_err(|error| format!("cannot create {stderr_path:?}: {error}"))?;
+        let status = Command::new(path)
             .args(arguments)
-            .output()
-            .map_err(|error| format!("cannot run pkg {arguments:?}: {error}"))?;
+            .stdout(stdout)
+            .stderr(stderr)
+            .status()
+            .map_err(|error| format!("cannot run {path} {arguments:?}: {error}"))?;
+        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        let _ = fs::remove_file(&stdout_path);
+        let _ = fs::remove_file(&stderr_path);
         Ok(PkgOutput {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            code: status.code(),
+            stdout,
+            stderr,
         })
+    }
+
+    fn pkg(arguments: &[&str]) -> Result<PkgOutput, String> {
+        // Coreutils manifests declare the /bin namespace; the binaries are
+        // mounted there for runtime lookups.
+        run_captured("/bin/pkg", arguments)
     }
 
     fn tail(text: &str, limit: usize) -> String {
@@ -761,6 +787,8 @@ mod native {
         let package_id = plan.required("package_id")?;
         let payload = plan.required("payload")?;
         let marker = plan.required("launch_marker")?;
+        let v1_marker = plan.optional("v1_marker").unwrap_or(marker);
+        let v2_marker = plan.optional("v2_marker").unwrap_or(marker);
         let (v1, v1_version) = (plan.required("v1")?, plan.required("v1_version")?);
         let (v2, v2_version) = (plan.required("v2")?, plan.required("v2_version")?);
         let tampered = plan.required("tampered")?;
@@ -773,25 +801,27 @@ mod native {
         let installed = pkg(&["install", v1])?;
         require_exit(&installed, &[0], "pkg install v1")?;
         require_version(package_id, v1_version, "after install")?;
-        require_payload(payload, marker, "launch v1")?;
+        require_payload(payload, v1_marker, "launch v1")?;
 
         let updated = pkg(&["update", v2])?;
         require_exit(&updated, &[0], "pkg update v2")?;
         require_version(package_id, v2_version, "after update")?;
-        require_payload(payload, marker, "launch v2")?;
+        require_payload(payload, v2_marker, "launch v2")?;
 
         let rejected = pkg(&["update", tampered])?;
+        // 4 is EXIT_REFUSED (authority/consent), 5 is EXIT_VERIFICATION.
+        // Only the verification failure proves the tampered payload was seen.
         require(
-            matches!(rejected.code, Some(4 | 5)),
+            rejected.code == Some(5),
             &format!(
-                "tampered update was not refused with exit 4/5: {:?}; stdout={}; stderr={}",
+                "tampered update was not refused with exit 5: {:?}; stdout={}; stderr={}",
                 rejected.code,
                 tail(&rejected.stdout, 800),
                 tail(&rejected.stderr, 800)
             ),
         )?;
         require_version(package_id, v2_version, "after tampered update")?;
-        require_payload(payload, marker, "launch after tampered update")?;
+        require_payload(payload, v2_marker, "launch after tampered update")?;
 
         let removed = pkg(&["remove", package_id])?;
         require_exit(&removed, &[0], "pkg remove")?;
