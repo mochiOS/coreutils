@@ -11,11 +11,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, id] if flag == "--case" => native::run_one(id),
+        [flag, id] if flag == "--time" => {
+            let start = std::time::Instant::now();
+            let status = native::run_one(id);
+            let elapsed = start.elapsed();
+            if status == 0 {
+                println!("PASS {id} {} us", elapsed.as_micros());
+            }
+            status
+        }
         [flag] if flag == "--autorun" => native::run_autorun(),
         [run_id, selected @ ..] => native::run_report(run_id, selected),
         _ => {
             eprintln!(
-                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID"
+                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID"
             );
             2
         }
