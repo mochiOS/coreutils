@@ -18,6 +18,13 @@ fn main() {
         [flag, code] if flag == "--exit-stamp" && matches!(code.as_str(), "0" | "1") => {
             spawn_profile::exit_stamp(code == "1")
         }
+        [flag] if flag == "--ipc-profile" => match native::ipc_profile() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("IPC profile: {error}");
+                1
+            }
+        },
         [flag] if flag == "--wait-profile" => match spawn_profile::wait_profile() {
             Ok(()) => 0,
             Err(error) => {
@@ -47,7 +54,7 @@ fn main() {
         [run_id, selected @ ..] => native::run_report(run_id, selected),
         _ => {
             eprintln!(
-                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-profile"
+                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-profile | os-test --ipc-profile"
             );
             2
         }
@@ -388,6 +395,45 @@ mod native {
             "duplicate widened handle rights",
         )
     }
+    pub fn ipc_profile() -> TestResult {
+        const BATCHES: u32 = 10;
+        const CALLS: u32 = 64;
+        const CLOCKS: u32 = 8192;
+        let now = || p::time::monotonic_nanoseconds().map_err(error);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || -> TestResult {
+            let endpoint = Handle(p::ipc::create_handle().map_err(error)?);
+            tx.send(endpoint.0).map_err(error)?;
+            let mut bytes = [0; 4];
+            for sequence in 0..BATCHES * CALLS {
+                let message = p::ipc::wait(u64::from(endpoint.0), &mut bytes).map_err(error)?;
+                require(message as u32 == 4 && bytes == sequence.to_le_bytes(), "bad request")?;
+                p::ipc::reply(message >> 32, &bytes).map_err(error)?;
+            }
+            Ok(())
+        });
+        let endpoint = rx.recv().map_err(error)?;
+        println!("batch clocks calls clock_us ipc_us");
+        for batch in 0..BATCHES {
+            let start = now()?;
+            for _ in 0..CLOCKS {
+                std::hint::black_box(now()?);
+            }
+            let middle = now()?;
+            for i in 0..CALLS {
+                let request = (batch * CALLS + i).to_le_bytes();
+                let mut reply = [0; 4];
+                let result = p::ipc::call(u64::from(endpoint), &request, &mut reply).map_err(error)?;
+                require(result as u32 == 4 && reply == request, "bad reply")?;
+            }
+            let end = now()?;
+            let clock_us = (middle - start) / 1000;
+            let ipc_us = (end - middle) / 1000;
+            println!("{batch} {CLOCKS} {CALLS} {clock_us} {ipc_us}");
+        }
+        worker.join().map_err(|_| "IPC worker panicked".to_string())?
+    }
+
     fn ipc_transfer() -> TestResult {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || -> TestResult {
