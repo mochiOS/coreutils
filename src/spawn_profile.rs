@@ -81,12 +81,31 @@ pub fn run(detail: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn exit_stamp(failure: bool) -> i32 {
+// The initial APIC ID is a sample of the guest CPU, not a host CPU or
+// a migration counter. Keep CPUID out of the ordinary timing runs.
+fn sample_apic_id(enabled: bool) -> Option<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if enabled {
+        return Some((std::arch::x86_64::__cpuid(1).ebx >> 24) as u8);
+    }
+    None
+}
+
+pub fn exit_stamp(failure: bool, sample_cpu: bool) -> i32 {
+    let cpu = sample_apic_id(sample_cpu);
     let Ok(now) = p::time::monotonic_nanoseconds() else {
         return 2;
     };
     let mut output = std::io::stdout().lock();
-    if output.write_all(&now.to_le_bytes()).and_then(|_| output.flush()).is_err() {
+    let mut message = [0; 9];
+    message[..8].copy_from_slice(&now.to_le_bytes());
+    let length = if let Some(id) = cpu {
+        message[8] = id;
+        9
+    } else {
+        8
+    };
+    if output.write_all(&message[..length]).and_then(|_| output.flush()).is_err() {
         return 2;
     }
     i32::from(failure)
@@ -107,18 +126,23 @@ fn observe(pid: u32) -> Result<libc::siginfo_t, String> {
 
 // Separate experiment: a timestamped child and a non-consuming observation
 // add work, so never fold these samples into the ordinary spawn profile.
-pub fn wait_profile() -> Result<(), String> {
+pub fn wait_profile(sample_cpu: bool) -> Result<(), String> {
     let now = || p::time::monotonic_nanoseconds().map_err(|e| format!("{e:?}"));
-    println!("us spawn child notify reap overlap");
+    let suffix = if sample_cpu { " start spawned child_cpu notified" } else { "" };
+    println!("us spawn child notify reap overlap{suffix}");
     for code in [0, 1].into_iter().cycle().take(10) {
         let mut command = Command::new("/system/bin/os-test");
-        command.args(["--exit-stamp", if code == 0 { "0" } else { "1" }]);
+        let mode = if sample_cpu { "--exit-cpu" } else { "--exit-stamp" };
+        command.args([mode, if code == 0 { "0" } else { "1" }]);
         command.stdout(Stdio::piped());
+        let start_cpu = sample_apic_id(sample_cpu);
         let start = now()?;
         let mut child = command.spawn().map_err(|e| e.to_string())?;
         let spawned = now();
+        let spawned_cpu = sample_apic_id(sample_cpu);
         let observed = observe(child.id());
         let notified = now();
+        let notified_cpu = sample_apic_id(sample_cpu);
         let status = child.wait().map_err(|e| e.to_string())?;
         let reaped = now()?;
         let info = observed?;
@@ -128,11 +152,18 @@ pub fn wait_profile() -> Result<(), String> {
             return Err(format!("inconsistent child status: {status}"));
         }
 
-        // Only eight bytes are written. Read after both waits so reading
-        // the pipe never substitutes for observing a process exit.
+        // Read after both waits so the pipe never substitutes for exit observation.
+        let mut input = child.stdout.take().ok_or("missing timestamp pipe")?;
         let mut bytes = [0; 8];
-        child.stdout.take().ok_or("missing timestamp pipe")?
-            .read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        input.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        let placement = match (start_cpu, spawned_cpu, notified_cpu) {
+            (Some(start), Some(spawned), Some(notified)) => {
+                let mut id = [0];
+                input.read_exact(&mut id).map_err(|e| e.to_string())?;
+                format!(" {start} {spawned} {} {notified}", id[0])
+            }
+            _ => String::new(),
+        };
         let stamp = u64::from_le_bytes(bytes);
         let (spawned, notified) = (spawned?, notified?);
         if !(start <= spawned && spawned <= notified && notified <= reaped)
@@ -140,7 +171,7 @@ pub fn wait_profile() -> Result<(), String> {
         {
             return Err("invalid wait timestamps".into());
         }
-        println!("{code} {} {} {} {} {}",
+        println!("{code} {} {} {} {} {}{placement}",
             (spawned - start) / 1000,
             stamp.saturating_sub(spawned) / 1000,
             (notified - spawned.max(stamp)) / 1000,
