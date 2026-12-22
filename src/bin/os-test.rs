@@ -15,6 +15,16 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, id] if flag == "--case" => native::run_one(id),
+        [flag, code] if flag == "--exit-stamp" && matches!(code.as_str(), "0" | "1") => {
+            spawn_profile::exit_stamp(code == "1")
+        }
+        [flag] if flag == "--wait-profile" => match spawn_profile::wait_profile() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("wait profile: {error}");
+                1
+            }
+        },
         [flag] if matches!(flag.as_str(), "--spawn-profile" | "--spawn-setup") => {
             match spawn_profile::run(flag == "--spawn-setup") {
                 Ok(()) => 0,
@@ -37,7 +47,7 @@ fn main() {
         [run_id, selected @ ..] => native::run_report(run_id, selected),
         _ => {
             eprintln!(
-                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup"
+                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-profile"
             );
             2
         }

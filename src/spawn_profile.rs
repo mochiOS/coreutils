@@ -1,7 +1,8 @@
 //! Single-threaded process timing. The child records its own milestones
 //! before exec replaces the inherited mapping. No I/O on the measured path.
 use mochi_user_platform as p;
-use std::process::Command;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 const SLOT_COUNT: usize = 15;
@@ -76,6 +77,76 @@ pub fn run(detail: bool) -> Result<(), String> {
             }
             println!();
         }
+    }
+    Ok(())
+}
+
+pub fn exit_stamp(failure: bool) -> i32 {
+    let Ok(now) = p::time::monotonic_nanoseconds() else {
+        return 2;
+    };
+    let mut output = std::io::stdout().lock();
+    if output.write_all(&now.to_le_bytes()).and_then(|_| output.flush()).is_err() {
+        return 2;
+    }
+    i32::from(failure)
+}
+
+fn observe(pid: u32) -> Result<libc::siginfo_t, String> {
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: waitid writes one siginfo_t on success. WNOWAIT leaves the
+    // event available to Child::wait, including when the child already exited.
+    let result = unsafe {
+        libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(unsafe { info.assume_init() })
+}
+
+// Separate experiment: a timestamped child and a non-consuming observation
+// add work, so never fold these samples into the ordinary spawn profile.
+pub fn wait_profile() -> Result<(), String> {
+    let now = || p::time::monotonic_nanoseconds().map_err(|e| format!("{e:?}"));
+    println!("us spawn child notify reap overlap");
+    for code in [0, 1].into_iter().cycle().take(10) {
+        let mut command = Command::new("/system/bin/os-test");
+        command.args(["--exit-stamp", if code == 0 { "0" } else { "1" }]);
+        command.stdout(Stdio::piped());
+        let start = now()?;
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        let spawned = now();
+        let observed = observe(child.id());
+        let notified = now();
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let reaped = now()?;
+        let info = observed?;
+        if info.si_pid != child.id() as i32 || info.si_code != libc::CLD_EXITED
+            || info.si_status != code || status.code() != Some(code)
+        {
+            return Err(format!("inconsistent child status: {status}"));
+        }
+
+        // Only eight bytes are written. Read after both waits so reading
+        // the pipe never substitutes for observing a process exit.
+        let mut bytes = [0; 8];
+        child.stdout.take().ok_or("missing timestamp pipe")?
+            .read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        let stamp = u64::from_le_bytes(bytes);
+        let (spawned, notified) = (spawned?, notified?);
+        if !(start <= spawned && spawned <= notified && notified <= reaped)
+            || !(start..=notified).contains(&stamp)
+        {
+            return Err("invalid wait timestamps".into());
+        }
+        println!("{code} {} {} {} {} {}",
+            (spawned - start) / 1000,
+            stamp.saturating_sub(spawned) / 1000,
+            (notified - spawned.max(stamp)) / 1000,
+            (reaped - notified) / 1000,
+            spawned.saturating_sub(stamp) / 1000,
+        );
     }
     Ok(())
 }
