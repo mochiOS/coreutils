@@ -4,31 +4,36 @@ use mochi_user_platform as p;
 use std::process::Command;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
+const SLOT_COUNT: usize = 15;
 static CLOCKS: AtomicPtr<AtomicU64> = AtomicPtr::new(std::ptr::null_mut());
 
 // Called only by the statically linked runtime in this executable.
 #[unsafe(no_mangle)]
 pub extern "C" fn __mochios_spawn_mark(index: usize) {
     let clocks = CLOCKS.load(Ordering::Acquire);
-    if clocks.is_null() || index >= 10 {
+    if clocks.is_null() || index >= SLOT_COUNT {
         return;
     }
     if let Ok(now) = p::time::monotonic_nanoseconds() {
         // SAFETY: the page is aligned, held across spawn and wait, and
-        // contains ten disjoint atomic slots shared with this child.
+        // contains disjoint atomic slots shared with this child.
         unsafe { (*clocks.add(index)).store(now + 1, Ordering::Release) };
     }
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(detail: bool) -> Result<(), String> {
     let object = p::memory_object::MemoryObject::create(4096).map_err(|e| format!("{e:?}"))?;
     let mut mapping = object
         .map(0, 4096, mnu_abi::MEMORY_ACCESS_READ | mnu_abi::MEMORY_ACCESS_WRITE)
         .map_err(|e| format!("{e:?}"))?;
     let ptr = mapping.as_mut_ptr().cast::<AtomicU64>();
     // SAFETY: the mapping owns a writable, aligned page until run returns.
-    let slots = unsafe { std::slice::from_raw_parts(ptr, 10) };
-    println!("us clone setup open image hash auth fds exec wait");
+    let slots = unsafe { std::slice::from_raw_parts(ptr, SLOT_COUNT) };
+    if detail {
+        println!("us clone writer attrs prep rpc publish actions rest wait");
+    } else {
+        println!("us clone setup open image hash auth fds exec wait");
+    }
     for _ in 0..5 {
         for (path, code) in [("/system/bin/true", 0), ("/system/bin/false", 1)] {
             for slot in slots {
@@ -45,7 +50,23 @@ pub fn run() -> Result<(), String> {
             if status.code() != Some(code) {
                 return Err(format!("{path}: {status}"));
             }
-            let times: Vec<_> = slots.iter().map(|s| s.load(Ordering::Acquire)).collect();
+            let mut times: Vec<_> = slots.iter().map(|s| s.load(Ordering::Acquire)).collect();
+            if detail {
+                // A spawn without attributes has no signal-default phase.
+                let defaults = if times[11] == 0 { times[12] } else { times[11] };
+                // Command resets SIGPIPE. With multiple resets the RPC
+                // markers delimit only the last disposition request.
+                let (begin, end) = match (times[13], times[14]) {
+                    (0, 0) => (defaults, defaults),
+                    pair => pair,
+                };
+                times = vec![
+                    times[0], times[1], times[10], defaults, begin, end,
+                    times[12], times[2], times[8], times[9],
+                ];
+            } else {
+                times.truncate(10);
+            }
             if times[0] == 0 || !times.is_sorted() {
                 return Err(format!("invalid marks: {times:?}"));
             }
