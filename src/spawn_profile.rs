@@ -1,5 +1,4 @@
-//! Single-threaded process timing. The child records its own milestones
-//! before exec replaces the inherited mapping. No I/O on the measured path.
+//! Single-threaded timing for direct creation and fork followed by exec.
 use mochi_user_platform as p;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -30,12 +29,10 @@ pub fn run(detail: bool) -> Result<(), String> {
     let ptr = mapping.as_mut_ptr().cast::<AtomicU64>();
     // SAFETY: the mapping owns a writable, aligned page until run returns.
     let slots = unsafe { std::slice::from_raw_parts(ptr, SLOT_COUNT) };
-    if detail {
-        println!("us clone writer attrs prep rpc publish actions rest wait");
-    } else {
-        println!("us clone setup open image hash auth fds exec wait");
+    if !detail {
+        println!("us prepare setup open image hash auth fds launch wait");
     }
-    for _ in 0..5 {
+    for round in 0..5 {
         for (path, code) in [("/system/bin/true", 0), ("/system/bin/false", 1)] {
             for slot in slots {
                 slot.store(0, Ordering::Relaxed);
@@ -46,13 +43,27 @@ pub fn run(detail: bool) -> Result<(), String> {
             let child = command.spawn();
             __mochios_spawn_mark(8);
             CLOCKS.store(std::ptr::null_mut(), Ordering::Release);
-            let status = child.and_then(|mut c| c.wait()).map_err(|e| e.to_string())?;
+            let mut child = child.map_err(|error| {
+                let marks: Vec<_> = slots.iter().enumerate()
+                    .filter_map(|(index, slot)| (slot.load(Ordering::Acquire) != 0).then_some(index))
+                    .collect();
+                format!("{path}: spawn: {error}, marks {marks:?}")
+            })?;
+            let status = child.wait().map_err(|error| format!("{path}: wait: {error}"))?;
             record_exit(slots)?;
             if status.code() != Some(code) {
                 return Err(format!("{path}: {status}"));
             }
             let mut times: Vec<_> = slots.iter().map(|s| s.load(Ordering::Acquire)).collect();
-            if detail {
+            let direct = times[10] == 0;
+            if detail && round == 0 && code == 0 {
+                if direct {
+                    println!("us prepare setup open image hash auth fds launch wait");
+                } else {
+                    println!("us clone writer attrs prep rpc publish actions rest wait");
+                }
+            }
+            if detail && !direct {
                 // A spawn without attributes has no signal-default phase.
                 let defaults = if times[11] == 0 { times[12] } else { times[11] };
                 // Command resets SIGPIPE. With multiple resets the RPC
