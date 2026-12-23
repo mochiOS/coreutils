@@ -43,6 +43,7 @@ usage: pkg <command> [options]
   pkg info <package-id>
   pkg install [--allow-downgrade] <path.mpkg | package-id[@version]>
   pkg update [--allow-downgrade] <path.mpkg | package-id[@version]>
+  pkg install|update store:<package-id> | store-beta:<package-id>
   pkg remove <package-id>";
 
 const SYSTEM_REPOSITORIES: &str = "/libraries/mochios-sdk/pkg/repositories.conf";
@@ -1851,6 +1852,103 @@ fn select_release(
     }))
 }
 
+const STORE_API: &str = "https://store.mochios.org/api/v1";
+
+fn store_version(version: &str, beta: bool) -> bool {
+    let numeric = |part: &str| {
+        !part.is_empty()
+            && (part == "0" || !part.starts_with('0'))
+            && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    let base = match (version.split_once("-beta."), beta) {
+        (Some((base, n)), true) if n != "0" && numeric(n) => base,
+        (None, false) => version,
+        _ => return false,
+    };
+    base.split('.').count() == 3 && base.split('.').all(numeric)
+}
+
+fn store_release(data: &[u8], id: &str, beta: bool) -> Result<ReleaseMetadata> {
+    let invalid = || Failure::verification("invalid AppStore release");
+    let Json::Object(root) = parse_json(std::str::from_utf8(data).map_err(|_| invalid())?)
+        .map_err(Failure::verification)?
+    else {
+        return Err(invalid());
+    };
+    if required_string(&root, "bundle_id").map_err(Failure::verification)? != id {
+        return Err(invalid());
+    }
+    // Only the first generally available release is recommended. Never promote
+    // a staged release or silently fall back to another repository.
+    let Some(Json::Array(releases)) =
+        object_field(&root, "releases").map_err(Failure::verification)?
+    else {
+        return Err(invalid());
+    };
+    let Some(first) = releases.first() else {
+        return Err(Failure::not_found(format!("no available release for {id}")));
+    };
+    let Json::Object(item) = first else {
+        return Err(invalid());
+    };
+    let get = |key| required_string(item, key).map_err(Failure::verification);
+    let version = get("version")?;
+    let sha256 = get("sha256")?;
+    let size = required_u64(item, "size").map_err(Failure::verification)?;
+    if get("bundle_id")? != id
+        || get("architecture")? != PACKAGE_ARCHITECTURE
+        || get("abi")? != PACKAGE_ABI
+        || get("release_id")?.is_empty()
+        || !valid_version(version)
+        || version.contains('+')
+        || !store_version(version, beta)
+        || !valid_sha256_hex(sha256)
+        || !(32..=MAX_PACKAGE_BYTES).contains(&size)
+    {
+        return Err(invalid());
+    }
+    let Some(Json::Array(stops)) =
+        object_field(&root, "withdrawals").map_err(Failure::verification)?
+    else {
+        return Err(invalid());
+    };
+    for stop in stops {
+        let Json::Object(record) = stop else {
+            return Err(invalid());
+        };
+        if required_string(record, "version").map_err(Failure::verification)? == version {
+            return Err(Failure::verification(format!(
+                "withdrawn release {version}"
+            )));
+        }
+    }
+    Ok(ReleaseMetadata {
+        package_id: id.to_owned(),
+        name: id.to_owned(),
+        version: version.to_owned(),
+        sha256: sha256.to_ascii_lowercase(),
+        size,
+    })
+}
+
+fn install_store(mutation: Mutation, id: &str, beta: bool) -> Result<()> {
+    if !valid_package_id(id) || id.contains("..") {
+        return Err(Failure::argument(format!("invalid AppStore id {id:?}")));
+    }
+    let channel = if beta { "beta" } else { "stable" };
+    let query = format!("architecture={PACKAGE_ARCHITECTURE}&abi={PACKAGE_ABI}&channel={channel}");
+    let base = format!("{STORE_API}/apps/{id}");
+    let bytes = http_get_bytes(
+        &format!("{base}/releases?{query}"),
+        MAX_RELEASE_JSON_BYTES,
+        HTTP_METADATA_TIMEOUT_MS,
+    )?;
+    let metadata = store_release(&bytes, id, beta)?;
+    ensure_not_downgrade(id, &metadata.version, false)?;
+    let url = format!("{base}/download?version={}&{query}", metadata.version);
+    install_verified(mutation, metadata, &url)
+}
+
 fn install_remote(
     mutation: Mutation,
     package_id: &str,
@@ -1883,9 +1981,13 @@ fn install_remote(
         )));
     }
 
+    install_verified(mutation, metadata, &repository.release_url(&tag, &asset))
+}
+
+fn install_verified(mutation: Mutation, metadata: ReleaseMetadata, url: &str) -> Result<()> {
     let path = temporary_package_path(&metadata.package_id, &metadata.version);
     println!("Downloading {} {}...", metadata.name, metadata.version);
-    let digest = http_download(&repository.release_url(&tag, &asset), &path, metadata.size)?;
+    let digest = http_download(url, &path, metadata.size)?;
     if !digest_matches(&digest, &metadata.sha256) {
         let _ = fs::remove_file(&path);
         return Err(Failure::verification(format!(
@@ -2214,6 +2316,12 @@ fn ensure_not_downgrade(package_id: &str, candidate: &str, allow_downgrade: bool
 }
 
 fn command_mutate(mutation: Mutation, subject: &str, allow_downgrade: bool) -> Result<()> {
+    if let Some(id) = subject.strip_prefix("store:") {
+        return install_store(mutation, id, false);
+    }
+    if let Some(id) = subject.strip_prefix("store-beta:") {
+        return install_store(mutation, id, true);
+    }
     if looks_like_path(subject) {
         let path = absolute_package_path(Path::new(subject))
             .map_err(|error| Failure::argument(format!("cannot resolve {subject:?}: {error}")))?;
@@ -2478,6 +2586,24 @@ mod tests {
         }
         assert!(valid_version(&"1".repeat(128)));
         assert!(!valid_version(&"1".repeat(129)));
+    }
+
+    #[test]
+    fn store_selects_only_compatible_available_releases() {
+        let data = r#"{"bundle_id":"a.b","withdrawals":[],"releases":[{"bundle_id":"a.b","release_id":"r","architecture":"x86_64","abi":"mochios-1","version":"1.0.1","size":512,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#;
+        assert!(store_release(data.as_bytes(), "a.b", false).is_ok());
+        assert!(store_release(data.as_bytes(), "a.b", true).is_err());
+        assert!(store_release(data.as_bytes(), "b.c", false).is_err());
+        let beta = data.replace("1.0.1", "1.0.2-beta.1");
+        assert!(store_release(beta.as_bytes(), "a.b", true).is_ok());
+        for bad in [
+            data.replace("x86_64", "arm64"),
+            data.replace("512", "0"),
+            data.replace("[]", r#"[{"version":"1.0.1"}]"#),
+            data.replace("releases", "staged_release"),
+        ] {
+            assert!(store_release(bad.as_bytes(), "a.b", false).is_err());
+        }
     }
 
     #[test]
