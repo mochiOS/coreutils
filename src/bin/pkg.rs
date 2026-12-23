@@ -789,6 +789,10 @@ fn version_key(version: &str) -> Option<(Vec<u64>, Option<&str>)> {
 /// release suffix (no suffix) after a pre-release suffix. This is best effort:
 /// when either side has a non-numeric component the comparison falls back to
 /// lexicographic order.
+fn beta_sequence(label: &str) -> Option<&str> {
+    label.strip_prefix("beta.").filter(|s| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn compare_versions(left: &str, right: &str) -> Ordering {
     let (Some((mut left_numbers, left_suffix)), Some((mut right_numbers, right_suffix))) =
         (version_key(left), version_key(right))
@@ -804,7 +808,10 @@ fn compare_versions(left: &str, right: &str) -> Ordering {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(left), Some(right)) => left.cmp(right),
+            (Some(left), Some(right)) => match (beta_sequence(left), beta_sequence(right)) {
+                (Some(a), Some(b)) => (a.len(), a).cmp(&(b.len(), b)),
+                _ => left.cmp(right),
+            },
         })
 }
 
@@ -2608,6 +2615,7 @@ mod tests {
 
     #[test]
     fn versions_compare_numerically() {
+        assert_eq!(compare_versions("1.0.0-beta.10", "1.0.0-beta.9"), Ordering::Greater);
         assert_eq!(compare_versions("1.10.0", "1.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("2.0", "1.99.99"), Ordering::Greater);
         assert_eq!(compare_versions("1.0.0", "1.0.0-beta.1"), Ordering::Greater);
