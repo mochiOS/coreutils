@@ -198,3 +198,89 @@ fn record_exit(slots: &[AtomicU64]) -> Result<(), String> {
     slots[9].store(now + 1, Ordering::Release);
     Ok(())
 }
+
+// A pipe would require spawn file actions and select the fork path.
+// Keep 0..3 for failures and reject samples spanning a full clock period.
+const PERIOD_MS: u64 = 120;
+const MS: u64 = 1_000_000;
+
+pub fn exit_clock() -> i32 {
+    match p::time::monotonic_nanoseconds() {
+        Ok(now) => 4 + ((now / MS) % PERIOD_MS) as i32,
+        Err(_) => 2,
+    }
+}
+
+pub fn direct_wait(mode: &str) -> Result<(), String> {
+    let timed = mode != "--wait-reap";
+    let peek = mode != "--wait-direct";
+    let now = || p::time::monotonic_nanoseconds().map_err(|e| format!("{e:?}"));
+    let mut slots = [const { AtomicU64::new(0) }; SLOT_COUNT];
+    println!("us spawn child remaining reap overlap");
+    for code in [0, 1].into_iter().cycle().take(10) {
+        let mut command = if timed {
+            let mut probe = Command::new("/system/bin/os-test");
+            probe.arg("--exit-clock");
+            probe
+        } else {
+            Command::new(if code == 0 { "/system/bin/true" } else { "/system/bin/false" })
+        };
+
+        // Only direct creation records image preparation in the parent.
+        slots[7].store(0, Ordering::Relaxed);
+        CLOCKS.store(slots.as_mut_ptr(), Ordering::Release);
+        let start = now();
+        let child = command.spawn();
+        let spawned = now();
+        CLOCKS.store(std::ptr::null_mut(), Ordering::Release);
+        let mut child = child.map_err(|e| e.to_string())?;
+        let observed = peek.then(|| (observe(child.id()), now()));
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let reaped = now()?;
+        let (start, spawned) = (start?, spawned?);
+        if slots[7].load(Ordering::Acquire) == 0 {
+            return Err("expected direct creation".into());
+        }
+        let exit = status.code().ok_or("abnormal exit")?;
+        let end = if let Some((info, timestamp)) = observed {
+            let info = info?;
+            if info.si_pid != child.id() as i32 || info.si_code != libc::CLD_EXITED
+                || info.si_status != exit
+            {
+                return Err("inconsistent exit observation".into());
+            }
+            timestamp?
+        } else {
+            reaped
+        };
+
+        if !(start <= spawned && spawned <= end && end <= reaped) {
+            return Err("invalid parent timestamps".into());
+        }
+        let stamp = if timed {
+            let base = start / MS;
+            if !(4..4 + PERIOD_MS as i32).contains(&exit) || end / MS - base >= PERIOD_MS {
+                return Err("invalid or ambiguous exit clock".into());
+            }
+            let offset = (exit as u64 - 4 + PERIOD_MS - base % PERIOD_MS) % PERIOD_MS;
+            let stamp = ((base + offset) * MS).max(start);
+            if stamp > end {
+                return Err("exit clock outside sample".into());
+            }
+            stamp
+        } else {
+            if exit != code {
+                return Err(format!("unexpected exit: {status}"));
+            }
+            spawned
+        };
+        println!("{code} {} {} {} {} {}",
+            (spawned - start) / 1000,
+            stamp.saturating_sub(spawned) / 1000,
+            (end - spawned.max(stamp)) / 1000,
+            (reaped - end) / 1000,
+            spawned.saturating_sub(stamp) / 1000,
+        );
+    }
+    Ok(())
+}

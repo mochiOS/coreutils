@@ -22,6 +22,16 @@ fn main() {
         [flag, code] if flag == "--exit-cpu" && matches!(code.as_str(), "0" | "1") => {
             spawn_profile::exit_stamp(code == "1", true)
         }
+        [flag] if flag == "--exit-clock" => spawn_profile::exit_clock(),
+        [flag] if matches!(flag.as_str(), "--wait-direct" | "--wait-observe" | "--wait-reap") => {
+            match spawn_profile::direct_wait(flag) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("direct wait: {error}");
+                    1
+                }
+            }
+        }
         [flag] if flag == "--ipc-profile" => match native::ipc_profile() {
             Ok(()) => 0,
             Err(error) => {
@@ -59,7 +69,7 @@ fn main() {
         [run_id, selected @ ..] => native::run_report(run_id, selected),
         _ => {
             eprintln!(
-                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-profile | os-test --wait-cpu (x86_64) | os-test --ipc-profile"
+                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-direct | os-test --wait-observe | os-test --wait-reap | os-test --wait-profile | os-test --wait-cpu (x86_64) | os-test --ipc-profile"
             );
             2
         }
