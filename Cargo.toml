@@ -8,6 +8,7 @@ edition = "2024"
 [dependencies]
 mochios-file-publication = { git = "https://github.com/mochiOS/devkit" }
 mochios-package-client = { git = "https://github.com/mochiOS/syscalls" }
+mochios-package-manifest = { git = "https://github.com/mochiOS/syscalls" }
 mochios-package-protocol = { git = "https://github.com/mochiOS/syscalls" }
 libc = { git = "https://github.com/mochiOS/libc", package = "libc" }
 mboot-protocol = { git = "https://github.com/mochiOS/mBoot", rev = "54d223a845c0b97a9c5d6fc5c2908c04ffec1f68", package = "mboot-protocol" }

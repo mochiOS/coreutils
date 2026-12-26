@@ -66,7 +66,7 @@ const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PACKAGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 /// Matches `mochios-package-protocol`'s maximum accepted package file.
 const MAX_LOCAL_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_MANIFEST_BYTES: u64 = mochios_package_manifest::MAX_MANIFEST_LEN as u64;
 const MPKG_HEADER_BYTES: usize = 32;
 const TAR_BLOCK_BYTES: usize = 512;
 
@@ -609,7 +609,11 @@ fn inspect_local_package(path: &Path) -> Result<LocalPackage> {
             if size == 0 || size > MAX_MANIFEST_BYTES {
                 return Err(package_invalid(path, "manifest.toml size is invalid"));
             }
-            let mut bytes = vec![0u8; size as usize];
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size as usize).map_err(|_| {
+                Failure::new(EXIT_RETRY, "not enough memory for the package manifest")
+            })?;
+            bytes.resize(size as usize, 0);
             reader.read_exact(&mut bytes)?;
             reader.skip(padded - size)?;
             manifest = Some(bytes);
@@ -2813,10 +2817,7 @@ mod tests {
         block
     }
 
-    #[test]
-    fn local_mpkg_manifest_is_read_and_the_file_is_hashed() {
-        let manifest =
-            b"[package]\nid = \"org.mochios.hello\"\nname = \"hello\"\nversion = \"1.2.0\"\n";
+    fn local_mpkg(manifest: &[u8]) -> Vec<u8> {
         let mut tar = Vec::new();
         tar.extend_from_slice(&tar_block("manifest.toml", manifest.len(), b'0'));
         tar.extend_from_slice(manifest);
@@ -2832,7 +2833,32 @@ mod tests {
         package.extend_from_slice(&(tar.len() as u64).to_le_bytes());
         package.extend_from_slice(&[0u8; 12]);
         package.extend_from_slice(&tar);
+        package
+    }
 
+    #[test]
+    fn local_manifest_size_matches_the_package_parser() {
+        let path = std::env::temp_dir().join(format!(
+            "mochios-pkg-manifest-limit-{}.mpkg",
+            std::process::id()
+        ));
+        let mut manifest = b"[package]\nid = \"org.example.tools\"\nversion = \"1.0.0\"\n#".to_vec();
+        manifest.resize(mochios_package_manifest::MAX_MANIFEST_LEN, b'x');
+        std::fs::write(&path, local_mpkg(&manifest)).unwrap();
+        let accepted = inspect_local_package(&path);
+        manifest.push(b'x');
+        std::fs::write(&path, local_mpkg(&manifest)).unwrap();
+        let rejected = inspect_local_package(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(accepted.unwrap().package_id, "org.example.tools");
+        assert!(rejected.is_err());
+    }
+
+    #[test]
+    fn local_mpkg_manifest_is_read_and_the_file_is_hashed() {
+        let manifest =
+            b"[package]\nid = \"org.mochios.hello\"\nname = \"hello\"\nversion = \"1.2.0\"\n";
+        let package = local_mpkg(manifest);
         let path = std::env::temp_dir().join(format!(
             "mochios-pkg-inspect-test-{}.mpkg",
             std::process::id()
