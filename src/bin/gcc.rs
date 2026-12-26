@@ -47,7 +47,8 @@ fn run() -> io::Result<()> {
             Argument::new("transaction", transaction.to_string()),
             Argument::new("size", source.len().to_string()),
         ],
-    )?;
+    )
+    .map_err(begin_error)?;
     let result = compile_transaction(agent, transaction, &source, &invocation.output);
     let _ = request_ok(
         agent,
@@ -55,6 +56,16 @@ fn run() -> io::Result<()> {
         vec![Argument::new("transaction", transaction.to_string())],
     );
     result
+}
+
+fn begin_error(error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::NotConnected {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        "mBoot compiler not connected. For native builds, install org.mochios.development-tools and use /libraries/mochios-sdk/bin/clang",
+    )
 }
 
 fn read_source(input: impl Read) -> io::Result<Vec<u8>> {
@@ -404,6 +415,23 @@ mod tests {
         assert_eq!(fs::read(&output).unwrap(), b"complete");
         assert_eq!(fs::metadata(&output).unwrap().mode() & 0o777, 0o755);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn only_missing_compiler_sessions_suggest_native_tools() {
+        let error = begin_error(protocol_error(ErrorCode::InvalidState));
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(error.to_string().contains("mochios-sdk/bin/clang"));
+        for code in [
+            ErrorCode::Busy,
+            ErrorCode::PermissionDenied,
+            ErrorCode::InvalidArgument,
+        ] {
+            assert_eq!(
+                begin_error(protocol_error(code)).to_string(),
+                protocol_error(code).to_string()
+            );
+        }
     }
 
     #[test]
