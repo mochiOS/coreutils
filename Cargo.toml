@@ -6,6 +6,7 @@ edition = "2024"
 [workspace]
 
 [dependencies]
+mochios-file-publication = { git = "https://github.com/mochiOS/devkit" }
 mochios-package-client = { git = "https://github.com/mochiOS/syscalls" }
 mochios-package-protocol = { git = "https://github.com/mochiOS/syscalls" }
 libc = { git = "https://github.com/mochiOS/libc", package = "libc" }
@@ -31,3 +32,6 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("mochios"))'] }

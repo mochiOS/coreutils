@@ -1,8 +1,9 @@
+use mochios_file_publication::PrivateDirectory;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,13 +35,9 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     let invocation = Invocation::parse(&arguments)?;
-    let source = fs::read(&invocation.source)?;
-    if source.is_empty() || source.len() > MAX_SOURCE_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "source must contain between 1 byte and 1 MiB",
-        ));
-    }
+    let input = fs::File::open(&invocation.source)?;
+    check_output(&input, &invocation.output)?;
+    let source = read_source(input)?;
     let agent = find_agent()?;
     let transaction = allocate_request_id();
     request_ok(
@@ -60,11 +57,56 @@ fn run() -> io::Result<()> {
     result
 }
 
+fn read_source(input: impl Read) -> io::Result<Vec<u8>> {
+    let mut source = Vec::new();
+    input
+        .take(MAX_SOURCE_SIZE as u64 + 1)
+        .read_to_end(&mut source)?;
+    if source.is_empty() || source.len() > MAX_SOURCE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source must contain between 1 byte and 1 MiB",
+        ));
+    }
+    Ok(source)
+}
+
+fn check_output(input: &fs::File, path: &Path) -> io::Result<()> {
+    let output = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let source = input.metadata()?;
+    if !output.is_file() || (source.dev(), source.ino()) == (output.dev(), output.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output must be a regular file distinct from the source",
+        ));
+    }
+    Ok(())
+}
+
+fn publish_executable(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = PrivateDirectory::new_in(parent, "gcc")?;
+    let mut file = stage.create_file("program")?;
+    write(&mut file)?;
+    file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    stage.publish("program", &file, path)
+}
+
 fn compile_transaction(
     agent: u64,
     transaction: u64,
     source: &[u8],
-    output_path: &PathBuf,
+    output_path: &Path,
 ) -> io::Result<()> {
     for (index, chunk) in source.chunks(TRANSFER_CHUNK_SIZE).enumerate() {
         request_ok(
@@ -86,8 +128,13 @@ fn compile_transaction(
     let output_size = response_usize(&response, "output_size")?;
     let diagnostics_size = response_usize(&response, "diagnostics_size")?;
     if diagnostics_size != 0 {
-        let diagnostics = download(agent, transaction, "diagnostics", diagnostics_size)?;
-        io::stderr().write_all(&diagnostics)?;
+        download(
+            agent,
+            transaction,
+            "diagnostics",
+            diagnostics_size,
+            &mut io::stderr().lock(),
+        )?;
     }
     if status != 0 {
         return Err(io::Error::other(format!(
@@ -100,21 +147,27 @@ fn compile_transaction(
             "mBoot GCC returned an empty executable",
         ));
     }
-    let executable = download(agent, transaction, "output", output_size)?;
-    fs::write(output_path, executable)?;
-    fs::set_permissions(output_path, fs::Permissions::from_mode(0o755))
+    publish_executable(output_path, |file| {
+        download(agent, transaction, "output", output_size, file)
+    })
 }
 
-fn download(agent: u64, transaction: u64, stream: &str, size: usize) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(size);
-    while output.len() < size {
+fn download(
+    agent: u64,
+    transaction: u64,
+    stream: &str,
+    size: usize,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < size {
         let response = request_ok(
             agent,
             KnownCommand::DeveloperRead,
             vec![
                 Argument::new("transaction", transaction.to_string()),
                 Argument::new("stream", stream),
-                Argument::new("offset", output.len().to_string()),
+                Argument::new("offset", offset.to_string()),
                 Argument::new("maximum", TRANSFER_CHUNK_SIZE.to_string()),
             ],
         )?;
@@ -129,12 +182,13 @@ fn download(agent: u64, transaction: u64, stream: &str, size: usize) -> io::Resu
             .argument("data")
             .ok_or_else(invalid_response)
             .and_then(decode_hex)?;
-        if data.is_empty() || output.len().saturating_add(data.len()) > size {
+        if data.is_empty() || data.len() > TRANSFER_CHUNK_SIZE || data.len() > size - offset {
             return Err(invalid_response());
         }
-        output.extend_from_slice(&data);
+        output.write_all(&data)?;
+        offset += data.len();
     }
-    Ok(output)
+    Ok(())
 }
 
 fn request_ok(agent: u64, command: KnownCommand, arguments: Vec<Argument>) -> io::Result<Message> {
@@ -311,6 +365,45 @@ mod tests {
             Invocation::parse(&["hello.c".into(), "-o".into(), "hello".into()]).unwrap();
         assert_eq!(invocation.source, PathBuf::from("hello.c"));
         assert_eq!(invocation.output, PathBuf::from("hello"));
+    }
+
+    #[test]
+    fn oversized_input_stops_after_one_excess_byte() {
+        let mut input = io::repeat(42).take(2 * MAX_SOURCE_SIZE as u64);
+        assert_eq!(
+            read_source(&mut input).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(input.limit(), MAX_SOURCE_SIZE as u64 - 1);
+        assert_eq!(
+            read_source(io::repeat(42).take(MAX_SOURCE_SIZE as u64))
+                .unwrap()
+                .len(),
+            MAX_SOURCE_SIZE
+        );
+        assert!(read_source(io::empty()).is_err());
+    }
+
+    #[test]
+    fn output_cannot_overwrite_the_source_and_failed_transfer_keeps_old_build() {
+        let dir = PrivateDirectory::new_in(&env::temp_dir(), "gcc-test").unwrap();
+        let source = dir.create_file("source.c").unwrap();
+        let output = dir.path().join("program");
+        fs::hard_link(dir.path().join("source.c"), &output).unwrap();
+        assert!(check_output(&source, &output).is_err());
+        fs::remove_file(&output).unwrap();
+        fs::write(&output, b"previous").unwrap();
+        check_output(&source, &output).unwrap();
+        let result = publish_executable(&output, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("transfer interrupted"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous");
+        publish_executable(&output, |file| file.write_all(b"complete")).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"complete");
+        assert_eq!(fs::metadata(&output).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
