@@ -291,6 +291,61 @@ mod native {
 
     pub const CASES: &[Case] = &[
         Case {
+            id: "runtime.ipc-profile",
+            timeout_seconds: 60,
+            run: ipc_profile,
+        },
+        Case {
+            id: "runtime.io-errors",
+            timeout_seconds: 60,
+            run: io_errors,
+        },
+        Case {
+            id: "runtime.mapped-file",
+            timeout_seconds: 60,
+            run: mapped_file,
+        },
+        Case {
+            id: "runtime.memory-alias",
+            timeout_seconds: 30,
+            run: memory_alias,
+        },
+        Case {
+            id: "runtime.usage",
+            timeout_seconds: 30,
+            run: usage,
+        },
+        Case {
+            id: "runtime.sleep-and-resume",
+            timeout_seconds: 30,
+            run: sleep_and_resume,
+        },
+        Case {
+            id: "runtime.child-stdio",
+            timeout_seconds: 30,
+            run: child_stdio,
+        },
+        Case {
+            id: "runtime.path-resolution",
+            timeout_seconds: 30,
+            run: path_resolution,
+        },
+        Case {
+            id: "runtime.service-lookup",
+            timeout_seconds: 30,
+            run: service_lookup,
+        },
+        Case {
+            id: "runtime.c-allocator",
+            timeout_seconds: 30,
+            run: c_allocator,
+        },
+        Case {
+            id: "runtime.cpu-features",
+            timeout_seconds: 30,
+            run: cpu_features,
+        },
+        Case {
             id: "native.identity",
             timeout_seconds: 30,
             run: identity,
@@ -372,6 +427,141 @@ mod native {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn mapped_file() -> TestResult {
+        use mochios_posix_client::memory::{MAP_SHARED, MS_SYNC, PROT_READ, PROT_WRITE};
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn msync(addr: *mut libc::c_void, len: usize, flags: i32) -> i32;
+        }
+        let dir = Scratch::new()?;
+        let path = dir.0.join("mapped");
+        let mut file = fs::File::create_new(&path).map_err(error)?;
+        file.write_all(&[0x35; 4096]).map_err(error)?;
+        // The file has a full page and remains open until the mapping is removed.
+        let addr = unsafe {
+            libc::mmap(std::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, file.as_raw_fd(), 0)
+        };
+        require(addr as isize != -1 && !addr.is_null(), "file mmap failed")?;
+        let (first, sync, release) = unsafe {
+            let bytes = addr.cast::<u8>();
+            let first = bytes.read_volatile();
+            bytes.add(4095).write_volatile(0x7b);
+            (first, msync(addr, 4096, MS_SYNC), libc::munmap(addr, 4096))
+        };
+        require(first == 0x35 && sync == 0 && release == 0, "mapping read, sync or unmap failed")?;
+        drop(file);
+        let bytes = fs::read(path).map_err(error)?;
+        require(bytes.len() == 4096 && bytes[4095] == 0x7b, "mapped write not persisted")
+    }
+
+    fn io_errors() -> TestResult {
+        let dir = Scratch::new()?;
+        let file = dir.0.join("file");
+        fs::write(&file, b"one").map_err(error)?;
+        let collision = fs::File::create_new(&file).expect_err("exclusive create replaced existing file");
+        require(collision.kind() == io::ErrorKind::AlreadyExists, "incorrect EEXIST")?;
+        require(fs::read(&file).map_err(error)? == b"one", "failed create changed content")?;
+        require(fs::write("/system/os-test-denied", b"x").is_err(), "System write allowed")
+    }
+
+    fn memory_alias() -> TestResult {
+        use p::syscall::{MEMORY_ACCESS_READ, MEMORY_ACCESS_WRITE};
+        let object = p::memory_object::MemoryObject::create(8192).map_err(error)?;
+        let mut writer = object.map(0, 8192, MEMORY_ACCESS_READ | MEMORY_ACCESS_WRITE).map_err(error)?;
+        let reader = object.map(0, 8192, MEMORY_ACCESS_READ).map_err(error)?;
+        require(writer.address() != reader.address(), "mappings alias the same address")?;
+        for (offset, value) in [(0, 1u8), (4095, 2), (4096, 3), (8191, 4)] {
+            // Both mappings are live, single-threaded and cover these byte offsets.
+            unsafe {
+                require(reader.as_ptr().add(offset).read_volatile() == 0, "new page not zeroed")?;
+                writer.as_mut_ptr().add(offset).write_volatile(value);
+                require(reader.as_ptr().add(offset).read_volatile() == value, "alias not coherent")?;
+            }
+        }
+        writer.unmap().map_err(|(_, e)| error(e))?;
+        require(unsafe { reader.as_ptr().read_volatile() } == 1, "unmap affected peer")?;
+        reader.unmap().map_err(|(_, e)| error(e))
+    }
+
+    fn usage() -> TestResult {
+        let before = p::syscall::execution::memory_usage(None).map_err(error)?;
+        let mut data = vec![0u8; 1024 * 1024];
+        for byte in data.iter_mut().step_by(4096) {
+            *byte = 42;
+        }
+        let after = p::syscall::execution::memory_usage(None).map_err(error)?;
+        std::hint::black_box(&data);
+        require(after.current_bytes != 0 && after.peak_bytes >= after.current_bytes
+            && after.peak_bytes >= before.peak_bytes, "invalid resident or peak usage")
+    }
+
+    fn sleep_and_resume() -> TestResult {
+        let start = p::time::monotonic_milliseconds().map_err(error)?;
+        p::thread::sleep_milliseconds(40).map_err(error)?;
+        let end = p::time::monotonic_milliseconds().map_err(error)?;
+        require(end >= start + 39, "sleep returned before deadline")
+    }
+
+    fn child_stdio() -> TestResult {
+        let dir = Scratch::new()?;
+        let file = dir.0.join("output");
+        let status = Command::new("/system/bin/echo")
+            .args(["mochi OS", "日本語", "42"])
+            .stdout(fs::File::create(&file).map_err(error)?)
+            .status().map_err(error)?;
+        require(status.success(), "echo failed")?;
+        require(fs::read(&file).map_err(error)? == "mochi OS 日本語 42\n".as_bytes(), "argv or redirected stdout changed")
+    }
+
+    fn path_resolution() -> TestResult {
+        let dir = Scratch::new()?;
+        fs::create_dir(dir.0.join("nested")).map_err(error)?;
+        fs::write(dir.0.join("value"), b"original").map_err(error)?;
+        let path = dir.0.join("nested/.././value");
+        require(fs::read(&path).map_err(error)? == b"original", "relative traversal changed file")?;
+        fs::rename(&path, dir.0.join("nested/moved")).map_err(error)?;
+        let missing = fs::read(path).expect_err("renamed path still openable");
+        require(missing.kind() == io::ErrorKind::NotFound, "missing path was not ENOENT")?;
+        require(fs::read(dir.0.join("nested/moved")).map_err(error)? == b"original", "rename lost data")
+    }
+
+    fn service_lookup() -> TestResult {
+        let first = broker()?;
+        require(first != 0 && first == broker()?, "capability service changed during lookup")?;
+        require(p::process::find_by_name("os-test.absent.service").map_err(error)? == 0, "absent service resolved")
+    }
+
+    fn c_allocator() -> TestResult {
+        // No Rust owner or alias exists for the C allocation.
+        unsafe {
+            let ptr = libc::calloc(8192, 1).cast::<u8>();
+            require(!ptr.is_null(), "calloc failed")?;
+            let zero = ptr.read() == 0 && ptr.add(8191).read() == 0;
+            ptr.add(8191).write(42);
+            let larger = libc::realloc(ptr.cast(), 16384).cast::<u8>();
+            if larger.is_null() {
+                libc::free(ptr.cast());
+                return Err("realloc failed".into());
+            }
+            let preserved = larger.add(8191).read() == 42;
+            libc::free(larger.cast());
+            require(zero && preserved, "C allocator did not preserve bytes")
+        }
+    }
+
+    fn cpu_features() -> TestResult {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cpu = core::arch::x86_64::__cpuid(0);
+            require(cpu.eax >= 1 && cpu.ebx != 0, "missing CPU vendor or leaf")?;
+            let features = core::arch::x86_64::__cpuid(1);
+            require(features.edx & (1 << 26) != 0 && std::is_x86_feature_detected!("sse2"), "missing SSE2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Err("CPU feature check is specific to x86_64".into())
     }
 
     fn identity() -> TestResult {
