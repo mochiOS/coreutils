@@ -65,11 +65,12 @@ fn main() {
             }
             status
         }
+        [flag, run_id] if flag == "--kvm" => native::run_kvm(run_id),
         [flag] if flag == "--autorun" => native::run_autorun(),
         [run_id, selected @ ..] => native::run_report(run_id, selected),
         _ => {
             eprintln!(
-                "usage: os-test RUN_ID [CASE_ID ...] | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-direct | os-test --wait-observe | os-test --wait-reap | os-test --wait-profile | os-test --wait-cpu (x86_64) | os-test --ipc-profile"
+                "usage: os-test RUN_ID [CASE_ID ...] | os-test --kvm RUN_ID | os-test --autorun | os-test --case CASE_ID | os-test --time CASE_ID | os-test --spawn-profile | os-test --spawn-setup | os-test --wait-direct | os-test --wait-observe | os-test --wait-reap | os-test --wait-profile | os-test --wait-cpu (x86_64) | os-test --ipc-profile"
             );
             2
         }
@@ -289,21 +290,67 @@ mod native {
             .map_err(|e| io::Error::other(format!("{e:?}")))
     }
 
+    // Keep this order in sync with tests/catalog.toml for keyboard-driven KVM.
     pub const CASES: &[Case] = &[
         Case {
-            id: "runtime.ipc-profile",
-            timeout_seconds: 60,
-            run: ipc_profile,
+            id: "native.identity",
+            timeout_seconds: 30,
+            run: identity,
         },
         Case {
-            id: "runtime.io-errors",
-            timeout_seconds: 60,
-            run: io_errors,
+            id: "native.handle-rights",
+            timeout_seconds: 30,
+            run: handle_rights,
         },
         Case {
-            id: "runtime.mapped-file",
+            id: "native.ipc-transfer",
+            timeout_seconds: 30,
+            run: ipc_transfer,
+        },
+        Case {
+            id: "posix.files",
+            timeout_seconds: 30,
+            run: files,
+        },
+        Case {
+            id: "cli.files",
+            timeout_seconds: 30,
+            run: file_commands,
+        },
+        Case {
+            id: "cli.volumes",
+            timeout_seconds: 30,
+            run: volume_commands,
+        },
+        Case {
+            id: "storage.inventory",
+            timeout_seconds: 30,
+            run: storage_inventory,
+        },
+        Case {
+            id: "posix.fd-sharing",
+            timeout_seconds: 30,
+            run: fd_sharing,
+        },
+        Case {
+            id: "posix.process",
             timeout_seconds: 60,
-            run: mapped_file,
+            run: process,
+        },
+        Case {
+            id: "posix.threads",
+            timeout_seconds: 30,
+            run: threads,
+        },
+        Case {
+            id: "security.launch-authorization",
+            timeout_seconds: 30,
+            run: launch_authorization,
+        },
+        Case {
+            id: "security.signed-image",
+            timeout_seconds: 30,
+            run: signed_image,
         },
         Case {
             id: "runtime.memory-alias",
@@ -346,59 +393,19 @@ mod native {
             run: cpu_features,
         },
         Case {
-            id: "native.identity",
-            timeout_seconds: 30,
-            run: identity,
-        },
-        Case {
-            id: "native.handle-rights",
-            timeout_seconds: 30,
-            run: handle_rights,
-        },
-        Case {
-            id: "native.ipc-transfer",
-            timeout_seconds: 30,
-            run: ipc_transfer,
-        },
-        Case {
-            id: "posix.files",
-            timeout_seconds: 30,
-            run: files,
-        },
-        Case {
-            id: "cli.files",
-            timeout_seconds: 30,
-            run: file_commands,
-        },
-        Case {
-            id: "cli.volumes",
-            timeout_seconds: 30,
-            run: volume_commands,
-        },
-        Case {
-            id: "posix.fd-sharing",
-            timeout_seconds: 30,
-            run: fd_sharing,
-        },
-        Case {
-            id: "posix.process",
+            id: "runtime.mapped-file",
             timeout_seconds: 60,
-            run: process,
+            run: mapped_file,
         },
         Case {
-            id: "posix.threads",
-            timeout_seconds: 30,
-            run: threads,
+            id: "runtime.io-errors",
+            timeout_seconds: 60,
+            run: io_errors,
         },
         Case {
-            id: "security.launch-authorization",
-            timeout_seconds: 30,
-            run: launch_authorization,
-        },
-        Case {
-            id: "security.signed-image",
-            timeout_seconds: 30,
-            run: signed_image,
+            id: "runtime.ipc-profile",
+            timeout_seconds: 60,
+            run: ipc_profile,
         },
     ];
 
@@ -718,6 +725,29 @@ mod native {
             "ordinary command could write System",
         )
     }
+    // The standard KVM suite attaches a blank, read-only 33 MiB secondary disk.
+    fn storage_inventory() -> TestResult {
+        use appcore::storage::{Kind, inventory};
+        let snapshot = inventory().map_err(error)?;
+        let entries = &snapshot.entries;
+        let disks = entries.iter().filter(|e| e.kind == Kind::Disk).count();
+        let extra = entries.iter().find(|e| {
+            e.kind == Kind::Disk && e.capacity == 33 * 1024 * 1024 && e.read_only == Some(true)
+        }).ok_or_else(|| format!("secondary disk missing or wrong access: {disks} disks"))?;
+        require(
+            disks == 2 && extra.sector_bytes == 4096 && extra.used.is_none()
+                && extra.mount.is_none() && extra.format.is_none()
+                && !entries.iter().any(|e| e.parent == Some(extra.id)),
+            "unexpected secondary disk geometry, layout, or mount",
+        )?;
+        require(
+            entries.iter().any(|e| e.mount.as_deref() == Some("/") && e.read_only == Some(false))
+                && entries.iter().any(|e| e.mount.as_deref() == Some("/system")
+                    && e.read_only == Some(true)),
+            "secondary disk changed active mounts",
+        )
+    }
+
     fn volume_commands() -> TestResult {
         let df = |args: &[&str]| {
             Command::new("/system/bin/df")
@@ -1024,7 +1054,8 @@ mod native {
             });
         }
         if chosen.is_empty() {
-            for case in CASES {
+            // Standalone runs do not have the host-provided secondary disk.
+            for case in CASES.iter().filter(|case| case.id != "storage.inventory") {
                 chosen.push(Case {
                     id: case.id,
                     timeout_seconds: case.timeout_seconds,
@@ -1044,6 +1075,11 @@ mod native {
             .map_err(|error| error.to_string())?;
         finish_report(run_id, status).map_err(|error| error.to_string())?;
         Ok(status)
+    }
+
+    pub fn run_kvm(run_id: &str) -> i32 {
+        let selected: Vec<_> = CASES.iter().map(|case| case.id.to_owned()).collect();
+        run_report(run_id, &selected)
     }
 
     pub fn run_report(run_id: &str, selected: &[String]) -> i32 {
