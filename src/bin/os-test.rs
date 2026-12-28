@@ -1065,8 +1065,39 @@ mod native {
         )
     }
 
+    fn replace_from_files() -> TestResult {
+        use mochios_file_publication::transfer::{Collision, Kind, Operation, Outcome};
+        use std::io::Read;
+        let dir = Scratch::new()?;
+        let source = dir.0.join("incoming");
+        let target = dir.0.join("current");
+        for kind in [Kind::Copy, Kind::Move] {
+            fs::write(&source, b"new").map_err(error)?;
+            fs::write(&target, b"old").map_err(error)?;
+            let mut reader = fs::File::open(&target).map_err(error)?;
+            let mut job = Operation::to_path(kind, source.clone(), &target).map_err(error)?;
+            require(job.conflict().is_some(), "missing replace confirmation")?;
+            job.resolve(Collision::Replace).map_err(error)?;
+            let result = loop {
+                job.tick();
+                if let Some(outcome) = job.take_result() {
+                    break outcome?;
+                }
+                require(job.conflict().is_none(), "unexpected second conflict")?;
+            };
+            require(matches!(result, Outcome::Completed(_)), "transfer did not finish")?;
+            let mut prior = Vec::new();
+            reader.read_to_end(&mut prior).map_err(error)?;
+            require(prior == b"old" && fs::read(&target).map_err(error)? == b"new",
+                "Files replacement changed the reader or lost the destination")?;
+            require(source.exists() == (kind == Kind::Copy), "wrong source disposition")?;
+        }
+        Ok(())
+    }
+
     fn file_commands() -> TestResult {
         use coreutils::transfer::Transfer::{self, Copy, Move};
+        replace_from_files()?;
         // os-test can write only to scratch, and cannot delegate home-directory
         // rights to shell commands. Exercise the command entry points in process.
         let dir = Scratch::new()?;
