@@ -313,6 +313,11 @@ mod native {
             run: files,
         },
         Case {
+            id: "posix.document-save",
+            timeout_seconds: 30,
+            run: guarded_save,
+        },
+        Case {
             id: "cli.files",
             timeout_seconds: 30,
             run: file_commands,
@@ -781,6 +786,77 @@ mod native {
             .join()
             .map_err(|_| "IPC worker panicked".to_string())?
     }
+    fn guarded_save() -> TestResult {
+        use mochios_posix_client::{
+            Client, ClientError, OpenAtBase, RenameGuard, StatAtBase, SyscallEndpointTransport,
+            file_revision,
+        };
+        use mochios_posix_protocol as wire;
+
+        let scratch = Scratch::new()?;
+        let destination = scratch.0.join("document");
+        let temporary = scratch.0.join("stage");
+        let client = Client::new(SyscallEndpointTransport::from_launch_context().map_err(error)?);
+        let parent = client.open_at(
+            OpenAtBase::ProcessRoot, wire::OPEN_READ | wire::OPEN_DIRECTORY | wire::OPEN_NOFOLLOW,
+            0, scratch.0.as_os_str().as_encoded_bytes(),
+        ).map_err(error)?;
+        let _parent = Handle(parent.handle);
+        let base = StatAtBase::Directory(parent);
+        let revision = |name: &str| {
+            let status = client.stat_at(base, wire::STAT_NOFOLLOW, name).map_err(error)?;
+            file_revision(status).ok_or_else(|| format!("missing revision for {name}"))
+        };
+        fs::write(&temporary, b"draft").map_err(error)?;
+        let stage = client.open_at(
+            OpenAtBase::Directory(parent), wire::OPEN_READ | wire::OPEN_WRITE | wire::OPEN_BENEATH,
+            0, "stage",
+        ).map_err(error)?;
+        let _stage = Handle(stage.handle);
+        client.fsync(stage).map_err(error)?;
+        let source = file_revision(client.fstat(stage).map_err(error)?)
+            .ok_or_else(|| "missing stage revision".to_string())?;
+        let publish = |expected| {
+            client.rename_at_checked(base, "stage", base, "document",
+                Some(RenameGuard { source, destination: expected }))
+        };
+
+        fs::write(&destination, b"first").map_err(error)?;
+        require(matches!(publish(None), Err(ClientError::Remote(-11))), "overwrote a new destination")?;
+        let first = revision("document")?;
+        fs::write(&destination, b"external edit").map_err(error)?;
+        require(matches!(publish(Some(first)), Err(ClientError::Remote(-11))), "overwrote a changed destination")?;
+        require(fs::read(&destination).map_err(error)? == b"external edit"
+            && fs::read(&temporary).map_err(error)? == b"draft", "conflict changed file contents")?;
+
+        let saved = publish(Some(revision("document")?)).map_err(error)?;
+        client.fsync(parent).map_err(error)?;
+        require(saved == Some(revision("document")?) && !temporary.exists()
+            && fs::read(&destination).map_err(error)? == b"draft", "publication revision or data mismatch")?;
+
+        fs::write(&temporary, b"unrelated").map_err(error)?;
+        require(matches!(publish(saved), Err(ClientError::Remote(-11)))
+            && fs::read(&destination).map_err(error)? == b"draft"
+            && fs::read(&temporary).map_err(error)? == b"unrelated",
+            "published a replacement stage")?;
+        let cleanup = |id| client.unlink_at_checked(base, 0, "stage", Some(id));
+        require(matches!(cleanup(source.node_id), Err(ClientError::Remote(-116)))
+            && fs::read(&temporary).map_err(error)? == b"unrelated", "removed a replacement stage")?;
+        cleanup(revision("stage")?.node_id).map_err(error)?;
+        client.fsync(parent).map_err(error)?;
+        require(!temporary.exists() && fs::read(&destination).map_err(error)? == b"draft",
+            "cleanup changed the published document")?;
+
+        let created = client.rename_at_checked(
+            base, "document", base, "new",
+            Some(RenameGuard { source: revision("document")?, destination: None }),
+        ).map_err(error)?;
+        client.fsync(parent).map_err(error)?;
+        require(created == Some(revision("new")?) && !destination.exists()
+            && fs::read(scratch.0.join("new")).map_err(error)? == b"draft",
+            "guarded creation lost the document or returned the wrong revision")
+    }
+
     fn files() -> TestResult {
         let dir = Scratch::new()?;
         let before = dir.0.join("before");
