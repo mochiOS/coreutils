@@ -6,6 +6,7 @@ edition = "2024"
 [workspace]
 
 [dependencies]
+appcore = { package = "mochios-appcore", git = "https://github.com/mochiOS/devkit", default-features = false }
 mochios-file-publication = { git = "https://github.com/mochiOS/devkit" }
 mochios-package-client = { git = "https://github.com/mochiOS/syscalls" }
 mochios-package-manifest = { git = "https://github.com/mochiOS/syscalls" }
@@ -19,6 +20,7 @@ mochios-capability-protocol = { git = "https://github.com/mochiOS/syscalls", pac
 mochios-net-device-protocol = { git = "https://github.com/mochiOS/syscalls", package = "mochios-net-device-protocol" }
 mochios-user-database = { git = "https://github.com/mochiOS/syscalls", package = "mochios-user-database" }
 mochios-user-protocol = { git = "https://github.com/mochiOS/syscalls", package = "mochios-user-protocol" }
+mochios-filesystem-protocol = { git = "https://github.com/mochiOS/syscalls" }
 mochios-posix-client = { git = "https://github.com/mochiOS/syscalls", package = "mochios-posix-client", default-features = false, features = ["syscall-endpoint"] }
 mochios-posix-protocol = { git = "https://github.com/mochiOS/syscalls", package = "mochios-posix-protocol" }
 mochios-test-support = { git = "https://github.com/mochiOS/syscalls" }

@@ -44,9 +44,11 @@ dependencies = [
  "mnu-abi",
  "mochi-user-platform",
  "mochi-user-syscall",
+ "mochios-appcore",
  "mochios-capability-protocol",
  "mochios-elf-signature",
  "mochios-file-publication",
+ "mochios-filesystem-protocol",
  "mochios-net-device-protocol",
  "mochios-package-client",
  "mochios-package-manifest",
@@ -150,6 +152,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -166,12 +174,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown",
+]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "libc"
 version = "0.2.190"
 
 [[package]]
 name = "mboot-protocol"
 version = "0.1.0"
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mnu-abi"
@@ -181,6 +217,7 @@ version = "0.1.0"
 name = "mochi-user-platform"
 version = "0.1.0"
 dependencies = [
+ "mboot-protocol",
  "mnu-abi",
  "mochi-user-syscall",
  "mochios-capability-protocol",
@@ -194,6 +231,23 @@ name = "mochi-user-syscall"
 version = "0.1.0"
 dependencies = [
  "mnu-abi",
+]
+
+[[package]]
+name = "mochios-appcore"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mochi-user-platform",
+ "mochios-filesystem-protocol",
+ "mochios-fonts",
+ "mochios-keychain-protocol",
+ "mochios-posix-client",
+ "mochios-posix-protocol",
+ "mochios-workspace-protocol",
+ "serde_json",
+ "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -216,6 +270,21 @@ version = "0.1.0"
 [[package]]
 name = "mochios-filesystem-protocol"
 version = "0.1.0"
+
+[[package]]
+name = "mochios-fonts"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "ttf-parser",
+]
+
+[[package]]
+name = "mochios-keychain-protocol"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "mochios-net-device-protocol"
@@ -354,6 +423,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "serde_spanned"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -423,10 +505,12 @@ version = "1.1.8+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20489e00e4d8741d6be680764cc12e270655e375a20d1011e844a9c3379e678d"
 dependencies = [
+ "indexmap",
  "serde_core",
  "serde_spanned",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -447,6 +531,18 @@ checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "typenum"
@@ -478,6 +574,12 @@ version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
 [[patch.unused]]
 name = "mnu"
 version = "0.1.0"
@@ -497,10 +599,6 @@ version = "0.1.0"
 [[patch.unused]]
 name = "viewkit"
 version = "2.0.0"
-
-[[patch.unused]]
-name = "mochios-appcore"
-version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-device-consent"
@@ -532,10 +630,6 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-http-client"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-keychain-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
@@ -572,10 +666,6 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "bootui"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-fonts"
 version = "0.1.0"
 
 [[patch.unused]]

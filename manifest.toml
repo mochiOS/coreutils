@@ -48,6 +48,13 @@ requires = [
 ]
 
 [[binary]]
+path = "/system/bin/df"
+kind = "application"
+requires = [
+    "fs.read.all",
+]
+
+[[binary]]
 path = "/system/bin/touch"
 kind = "application"
 requires = [

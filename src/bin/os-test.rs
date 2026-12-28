@@ -371,6 +371,11 @@ mod native {
             run: file_commands,
         },
         Case {
+            id: "cli.volumes",
+            timeout_seconds: 30,
+            run: volume_commands,
+        },
+        Case {
             id: "posix.fd-sharing",
             timeout_seconds: 30,
             run: fd_sharing,
@@ -713,6 +718,56 @@ mod native {
             "ordinary command could write System",
         )
     }
+    fn volume_commands() -> TestResult {
+        let df = |args: &[&str]| {
+            Command::new("/system/bin/df")
+                .args(args)
+                .output()
+                .map_err(|error| format!("df: {error}"))
+        };
+        let output = df(&["-k", "/", "/tmp", "/system"])?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let rows: Vec<Vec<_>> = text.lines().skip(1).map(|s| s.split_whitespace().collect()).collect();
+        require(
+            output.status.success() && rows.len() == 3 && rows.iter().all(|r| r.len() == 7),
+            &format!("df: {text} {}", String::from_utf8_lossy(&output.stderr)),
+        )?;
+        for row in &rows {
+            let number = |i: usize| row[i].parse::<u128>().map_err(|e| e.to_string());
+            let total = number(1)?;
+            let used = number(2)?;
+            require(total > 0 && used + number(3)? == total, &text)?;
+            require(row[4] == format!("{}%", (100 * used).div_ceil(total)), &text)?;
+        }
+        require(
+            rows[0][0] == rows[1][0] && rows[0][0] != rows[2][0]
+                && rows[0][5] == "rw" && rows[1][5] == "rw" && rows[2][5] == "ro",
+            &text,
+        )?;
+        let dir = Scratch::new()?;
+        let missing = dir.0.join("missing");
+        let mounts = df(&[])?;
+        let listing = String::from_utf8_lossy(&mounts.stdout);
+        require(
+            mounts.status.success()
+                && listing.lines().any(|line| line.ends_with("rw /"))
+                && listing.lines().any(|line| line.ends_with("ro /system")),
+            &format!("df: {listing} {}", String::from_utf8_lossy(&mounts.stderr)),
+        )?;
+        let relative = df(&["-h", "."])?;
+        let sizes = String::from_utf8_lossy(&relative.stdout);
+        require(
+            relative.status.success() && sizes.contains("iB") && sizes.trim_end().ends_with(" ."),
+            &format!("relative df: {sizes} {}", String::from_utf8_lossy(&relative.stderr)),
+        )?;
+        let partial = df(&["-h", "--", missing.to_str().unwrap(), "/system"])?;
+        require(
+            !partial.status.success() && String::from_utf8_lossy(&partial.stderr).contains("missing")
+                && String::from_utf8_lossy(&partial.stdout).contains("ro /system"),
+            "df must report a missing path and continue with subsequent paths",
+        )
+    }
+
     fn file_commands() -> TestResult {
         use coreutils::transfer::Transfer::{self, Copy, Move};
         // os-test can write only to scratch, and cannot delegate home-directory
