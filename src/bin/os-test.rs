@@ -422,6 +422,11 @@ mod native {
             run: package_distribution,
         },
         Case {
+            id: "storage.checkpoint",
+            timeout_seconds: 30,
+            run: save_checkpoint,
+        },
+        Case {
             id: "storage.unclean",
             timeout_seconds: 30,
             run: interrupted_copy,
@@ -450,6 +455,43 @@ mod native {
         },
     ];
 
+    fn save_checkpoint() -> TestResult {
+        use mochios_posix_client::{
+            Client, OpenAtBase, RenameGuard, StatAtBase, SyscallEndpointTransport, file_revision,
+        };
+        use mochios_posix_protocol as wire;
+
+        let path = "/tmp/recovery-original";
+        let inventory = appcore::storage::inventory().map_err(error)?;
+        if inventory.entries.iter().any(|entry| {
+            entry.mount.as_deref() == Some("/") && entry.read_only == Some(true)
+        }) {
+            return require(fs::read(path).map_err(error)? == b"original contents\n",
+                "synced document did not survive the interruption");
+        }
+
+        let client = Client::new(SyscallEndpointTransport::from_launch_context().map_err(error)?);
+        let dir = client.open_at(OpenAtBase::ProcessRoot,
+            wire::OPEN_READ | wire::OPEN_DIRECTORY | wire::OPEN_NOFOLLOW, 0, "/tmp").map_err(error)?;
+        let _dir = Handle(dir.handle);
+        let base = StatAtBase::Directory(dir);
+        let mut file = fs::File::create_new("/tmp/recovery-stage").map_err(error)?;
+        file.write_all(b"original contents\n").map_err(error)?;
+        file.sync_all().map_err(error)?;
+        drop(file);
+        let revision = |name: &str| {
+            let status = client.stat_at(base, wire::STAT_NOFOLLOW, name).map_err(error)?;
+            file_revision(status).ok_or_else(|| format!("missing revision for {name}"))
+        };
+        let guard = RenameGuard { source: revision("recovery-stage")?, destination: None };
+        let published = client.rename_at_checked(base, "recovery-stage", base,
+            "recovery-original", Some(guard)).map_err(error)?;
+        client.fsync(dir).map_err(error)?;
+        require(published == Some(revision("recovery-original")?)
+            && fs::read(path).map_err(error)? == b"original contents\n",
+            "checkpoint publication failed")
+    }
+
     fn interrupted_copy() -> TestResult {
         let snapshot = appcore::storage::inventory().map_err(error)?;
         if snapshot.entries.iter().any(|entry| {
@@ -464,11 +506,11 @@ mod native {
         require(fs::metadata(source).map_err(error)?.len() == 32 * 1024 * 1024,
             "missing copy fixture")?;
         let path = "/tmp/recovery-original";
-        let mut file = fs::OpenOptions::new().write(true).create_new(true)
-            .open(path).map_err(error)?;
-        file.write_all(b"original contents\n").map_err(error)?;
-        file.sync_all().map_err(error)?;
-        drop(file);
+        require(fs::read(path).map_err(error)? == b"original contents\n",
+            "checkpoint missing before copy")?;
+        let marker = fs::File::create_new("/tmp/recovery-copy-started").map_err(error)?;
+        marker.sync_all().map_err(error)?;
+        drop(marker);
         // Use the same cp entry point as cli.files. The standalone cp binary
         // also requests home write access, which os-test cannot delegate.
         let result = coreutils::transfer::Transfer::Copy.run(&[source.into(), path.into()]);
