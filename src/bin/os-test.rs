@@ -262,8 +262,18 @@ mod native {
         thread,
     };
 
-    /// Flush one complete framed record in a single diagnostic write. Other
-    /// process logs cannot split it between a JSON field and its newline.
+    fn send_report(bytes: &[u8]) -> io::Result<()> {
+        p::io::stdout(bytes).map_err(|err| {
+            if err.native_error() == Some(mochi_user_syscall::NativeError::AccessDenied) {
+                io::Error::new(io::ErrorKind::PermissionDenied,
+                    "Serial reporting requires kernel.debug. Use a development autorun image for KVM, or run a single test here with os-test --time CASE_ID.")
+            } else {
+                io::Error::other(format!("serial report failed: {err:?}"))
+            }
+        })
+    }
+
+    /// Buffer a complete frame before sending it to the diagnostic console.
     #[derive(Default)]
     pub struct ReportWriter(Vec<u8>);
     impl Write for ReportWriter {
@@ -280,14 +290,13 @@ mod native {
             }
             let mut framed = b"\nMOCHIOS_TEST_JSON ".to_vec();
             framed.extend_from_slice(&self.0);
-            p::io::stdout(&framed).map_err(|e| io::Error::other(format!("{e:?}")))?;
+            send_report(&framed)?;
             self.0.clear();
             Ok(())
         }
     }
     pub fn finish_report(run_id: &str, status: i32) -> io::Result<()> {
-        p::io::stdout(format!("\nMOCHIOS_TEST_FINISH {run_id} {status}\n").as_bytes())
-            .map_err(|e| io::Error::other(format!("{e:?}")))
+        send_report(format!("\nMOCHIOS_TEST_FINISH {run_id} {status}\n").as_bytes())
     }
 
     // Keep this order in sync with tests/catalog.toml for keyboard-driven KVM.
@@ -1333,8 +1342,8 @@ mod native {
             .map_err(|error| error.to_string())?;
         if status == 0 && selected.iter().any(|id| id == "storage.interrupted") {
             let reason = interruption_reason()?;
-            p::io::stdout(format!("\nMOCHIOS_STORAGE_REASON {run_id} {reason:?}\n").as_bytes())
-                .map_err(error)?;
+            send_report(format!("\nMOCHIOS_STORAGE_REASON {run_id} {reason:?}\n").as_bytes())
+                .map_err(|error| error.to_string())?;
         }
         finish_report(run_id, status).map_err(|error| error.to_string())?;
         Ok(status)
