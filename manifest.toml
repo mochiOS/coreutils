@@ -56,6 +56,32 @@ requires = [
 ]
 
 [[binary]]
+path = "/system/bin/mkdir"
+kind = "application"
+requires = [
+    "fs.write.tmp",
+    "fs.write.user",
+]
+
+[[binary]]
+path = "/system/bin/cp"
+kind = "application"
+requires = [
+    "fs.read.all",
+    "fs.write.tmp",
+    "fs.write.user",
+]
+
+[[binary]]
+path = "/system/bin/mv"
+kind = "application"
+requires = [
+    "fs.read.all",
+    "fs.write.tmp",
+    "fs.write.user",
+]
+
+[[binary]]
 path = "/system/bin/rm"
 kind = "application"
 requires = [

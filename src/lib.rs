@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod transfer;
 pub mod user_management;
 
 fn transient_pause() {

@@ -68,6 +68,27 @@
       "when": {}
     },
     {
+      "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/mkdir",
+      "area": "system",
+      "destination": "bin/mkdir",
+      "mode": 493,
+      "when": {}
+    },
+    {
+      "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/cp",
+      "area": "system",
+      "destination": "bin/cp",
+      "mode": 493,
+      "when": {}
+    },
+    {
+      "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/mv",
+      "area": "system",
+      "destination": "bin/mv",
+      "mode": 493,
+      "when": {}
+    },
+    {
       "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/rm",
       "area": "system",
       "destination": "bin/rm",

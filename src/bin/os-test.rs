@@ -366,6 +366,11 @@ mod native {
             run: files,
         },
         Case {
+            id: "cli.files",
+            timeout_seconds: 30,
+            run: file_commands,
+        },
+        Case {
             id: "posix.fd-sharing",
             timeout_seconds: 30,
             run: fd_sharing,
@@ -708,6 +713,43 @@ mod native {
             "ordinary command could write System",
         )
     }
+    fn file_commands() -> TestResult {
+        use coreutils::transfer::Transfer::{self, Copy, Move};
+        // os-test can write only to scratch, and cannot delegate home-directory
+        // rights to shell commands. Exercise the command entry points in process.
+        let dir = Scratch::new()?;
+        let run = |command: Transfer, names: &[&str], success: bool| {
+            let args: Vec<_> = names.iter().map(|name| dir.0.join(name).into_os_string()).collect();
+            let result = command.run(&args);
+            require(result.is_ok() == success, &format!("{names:?}: {result:?}"))
+        };
+        let read = |name: &str| fs::read(dir.0.join(name)).map_err(error);
+        let data = b"first\0second";
+        fs::write(dir.0.join("source"), data).map_err(error)?;
+        fs::write(dir.0.join("other"), b"other").map_err(error)?;
+        fs::create_dir(dir.0.join("folder")).map_err(error)?;
+        run(Copy, &["source", "other", "folder"], true)?;
+        require(read("folder/source")? == data && read("folder/other")? == b"other", "copy mismatch")?;
+        fs::create_dir(dir.0.join("batch")).map_err(error)?;
+        fs::write(dir.0.join("batch/source"), b"keep").map_err(error)?;
+        fs::write(dir.0.join("folder/source"), b"second").map_err(error)?;
+        for cmd in [Move, Copy] {
+            run(cmd, &["source", "folder/source", "batch"], false)?;
+            require(read("batch/source")? == b"keep" && read("source")? == data
+                && read("folder/source")? == b"second", "ambiguous batch changed files")?;
+        }
+        run(Copy, &["source", "source"], false)?;
+        run(Copy, &["missing", "source"], false)?;
+        require(read("source")? == data, "failed copy damaged destination")?;
+        run(Copy, &["other", "source"], true)?;
+        require(read("source")? == b"other", "replacement failed")?;
+        run(Move, &["folder/source", "renamed"], true)?;
+        require(read("renamed")? == b"second" && !dir.0.join("folder/source").try_exists().map_err(error)?,
+            "rename lost data or retained source")?;
+        run(Move, &["renamed", "missing/item"], false)?;
+        require(read("renamed")? == b"second", "failed move lost source")
+    }
+
     fn fd_sharing() -> TestResult {
         let dir = Scratch::new()?;
         let path = dir.0.join("offset");
