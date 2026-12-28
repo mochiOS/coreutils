@@ -723,6 +723,9 @@ mod native {
             let result = command.run(&args);
             require(result.is_ok() == success, &format!("{names:?}: {result:?}"))
         };
+        let tree = |flag: &str, from: &str, to: &str| Copy.run(&[
+            flag.into(), dir.0.join(from).into_os_string(), dir.0.join(to).into_os_string()
+        ]);
         let read = |name: &str| fs::read(dir.0.join(name)).map_err(error);
         let data = b"first\0second";
         fs::write(dir.0.join("source"), data).map_err(error)?;
@@ -738,6 +741,28 @@ mod native {
             require(read("batch/source")? == b"keep" && read("source")? == data
                 && read("folder/source")? == b"second", "ambiguous batch changed files")?;
         }
+        fs::create_dir_all(dir.0.join("folder/nested/empty")).map_err(error)?;
+        fs::write(dir.0.join("folder/nested/data"), data).map_err(error)?;
+        run(Copy, &["folder", "without-flag"], false)?;
+        require(tree("-r", "folder", "folder/nested").is_err(), "recursive self-copy succeeded")?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.0.join("folder"), fs::Permissions::from_mode(0o700)).map_err(error)?;
+        tree("-R", "folder", "renamed-tree").map_err(error)?;
+        let copied_mode = fs::metadata(dir.0.join("renamed-tree")).map_err(error)?.permissions().mode();
+        require(copied_mode & 0o777 == 0o700, "folder permissions changed during copy")?;
+        fs::create_dir(dir.0.join("batch/renamed-tree")).map_err(error)?;
+        run(Move, &["renamed-tree", "batch"], false)?;
+        require(!dir.0.join("batch/renamed-tree/source").try_exists().map_err(error)?
+            && read("renamed-tree/source")? == b"second", "move replaced an existing folder")?;
+        require(read("renamed-tree/nested/data")? == data
+            && dir.0.join("renamed-tree/nested/empty").is_dir(), "incomplete tree copy")?;
+        tree("-r", "folder", "batch").map_err(error)?;
+        fs::write(dir.0.join("batch/folder/source"), b"keep").map_err(error)?;
+        require(tree("-r", "folder", "batch").is_err()
+            && read("batch/folder/source")? == b"keep", "existing folder was replaced")?;
+        run(Move, &["renamed-tree", "moved-tree"], true)?;
+        require(read("moved-tree/nested/data")? == data
+            && read("folder/nested/data")? == data, "moving the tree damaged its source copy")?;
         run(Copy, &["source", "source"], false)?;
         run(Copy, &["missing", "source"], false)?;
         require(read("source")? == data, "failed copy damaged destination")?;

@@ -1,4 +1,5 @@
 use mochios_file_publication::PrivateDirectory;
+use mochios_file_publication::transfer::{Collision, Kind, Operation, Outcome};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -70,18 +71,55 @@ pub enum Transfer {
     Move,
 }
 
+// A shell command cannot ask how to merge a directory tree. Never replace a
+// folder or an entry that appeared after the transfer began.
+fn staged(kind: Kind, source: &Path, target: &Path) -> io::Result<()> {
+    let mut job = Operation::to_path(kind, source.to_owned(), target)?;
+    loop {
+        if job.conflict().is_some() {
+            job.resolve(Collision::Skip)?;
+        }
+        job.tick();
+        match job.take_result() {
+            None => continue,
+            Some(Ok(Outcome::Completed(_))) => return Ok(()),
+            Some(Ok(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            Some(Err(message)) => return Err(io::Error::other(message)),
+        }
+    }
+}
+
 impl Transfer {
-    fn apply(self, source: &Path, target: &Path) -> io::Result<()> {
+    fn apply(self, source: &Path, target: &Path, recursive: bool) -> io::Result<()> {
         let existing = destination(target)?;
+        let metadata = fs::symlink_metadata(source)?;
         match self {
+            Self::Copy if recursive && metadata.is_dir() => staged(Kind::Copy, source, target),
+            Self::Copy if recursive && metadata.is_symlink() => Err(io::Error::other(
+                "recursive copy does not follow symbolic links",
+            )),
             Self::Copy => copy(source, target, existing),
             Self::Move => {
-                let metadata = fs::symlink_metadata(source)?;
                 if existing.as_ref().map(identity) == Some(identity(&metadata)) {
                     return Err(io::Error::other("source and destination are the same file"));
                 }
-                // Do not emulate a cross-volume rename by removing a path after copying it.
-                fs::rename(source, target)
+                if existing.as_ref().is_some_and(Metadata::is_dir) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "destination folder already exists",
+                    ));
+                }
+                match fs::rename(source, target) {
+                    Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                        staged(Kind::Move, source, target)
+                    }
+                    result => result,
+                }
             }
         }
     }
@@ -90,20 +128,32 @@ impl Transfer {
         let usage = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "expected [--] SOURCE... DESTINATION",
+                match self {
+                    Self::Copy => "expected [-R|-r] [--] SOURCE... DESTINATION",
+                    Self::Move => "expected [--] SOURCE... DESTINATION",
+                },
             )
         };
-        let operands = if args.first().is_some_and(|arg| arg == "--") {
-            &args[1..]
-        } else {
-            if args
-                .iter()
-                .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))
-            {
-                return Err(usage());
+        let mut recursive = false;
+        let mut operands = args;
+        while let Some((option, rest)) = operands.split_first() {
+            if option == "--" {
+                operands = rest;
+                break;
             }
-            args
-        };
+            if matches!(self, Self::Copy) && (option == "-r" || option == "-R") {
+                recursive = true;
+                operands = rest;
+            } else {
+                if operands
+                    .iter()
+                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+                {
+                    return Err(usage());
+                }
+                break;
+            }
+        }
         let [sources @ .., last] = operands else {
             return Err(usage());
         };
@@ -132,7 +182,7 @@ impl Transfer {
             plan.push((source, target));
         }
         for (source, target) in plan {
-            self.apply(source, &target).map_err(|error| {
+            self.apply(source, &target, recursive).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("{} -> {}: {error}", source.display(), target.display()),
