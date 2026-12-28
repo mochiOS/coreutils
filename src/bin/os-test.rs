@@ -934,7 +934,34 @@ mod native {
         client.fsync(parent).map_err(error)?;
         require(created == Some(revision("new")?) && !destination.exists()
             && fs::read(scratch.0.join("new")).map_err(error)? == b"draft",
-            "guarded creation lost the document or returned the wrong revision")
+            "guarded creation lost the document or returned the wrong revision")?;
+
+        // Readers such as a preview and an editor may still have two earlier
+        // versions open. A third save must publish without invalidating either.
+        let path = scratch.0.join("new");
+        let mut readers = Vec::new();
+        for bytes in [b"first", b"final"] {
+            readers.push(fs::File::open(&path).map_err(error)?);
+            let mut next = fs::File::create_new(&temporary).map_err(error)?;
+            next.write_all(bytes).map_err(error)?;
+            next.sync_all().map_err(error)?;
+            let guard = RenameGuard {
+                source: revision("stage")?,
+                destination: Some(revision("new")?),
+            };
+            let published = client.rename_at_checked(base, "stage", base, "new", Some(guard))
+                .map_err(error)?;
+            client.fsync(parent).map_err(error)?;
+            require(published == Some(revision("new")?) && fs::read(&path).map_err(error)? == bytes,
+                "repeated save did not publish the latest revision")?;
+        }
+        for (mut reader, expected) in readers.into_iter().zip([b"draft", b"first"]) {
+            let mut actual = Vec::new();
+            reader.read_to_end(&mut actual).map_err(error)?;
+            require(actual == expected, "open reader lost its original revision")?;
+        }
+        require(fs::read_dir(&scratch.0).map_err(error)?.count() == 1
+            && fs::read(path).map_err(error)? == b"final", "stale entries after closing readers")
     }
 
     fn files() -> TestResult {
