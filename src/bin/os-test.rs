@@ -823,9 +823,28 @@ mod native {
 
         fs::write(&destination, b"first").map_err(error)?;
         require(matches!(publish(None), Err(ClientError::Remote(-11))), "overwrote a new destination")?;
+        require(fs::read(&destination).map_err(error)? == b"first"
+            && fs::read(&temporary).map_err(error)? == b"draft",
+            "creation conflict changed file contents")?;
+
         let first = revision("document")?;
+        fs::write(&destination, b"other").map_err(error)?;
+        // Avoid relying on the guest clock ticking between two quick writes.
+        use wire::file_time::{Change, Update};
+        client.utimens_at(base, "document", Update {
+            access: Change::Omit,
+            modification: Change::Set { seconds: first.modified.0 + 1, nanoseconds: 0 },
+        }, 0).map_err(error)?;
+        let edited = revision("document")?;
+        require(first.node_id == edited.node_id && first.size == edited.size
+            && first.modified != edited.modified, "expected a same-size edit in place")?;
+        require(matches!(publish(Some(first)), Err(ClientError::Remote(-11)))
+            && fs::read(&destination).map_err(error)? == b"other"
+            && fs::read(&temporary).map_err(error)? == b"draft",
+            "same-size edit was not preserved")?;
+
         fs::write(&destination, b"external edit").map_err(error)?;
-        require(matches!(publish(Some(first)), Err(ClientError::Remote(-11))), "overwrote a changed destination")?;
+        require(matches!(publish(Some(edited)), Err(ClientError::Remote(-11))), "overwrote a changed destination")?;
         require(fs::read(&destination).map_err(error)? == b"external edit"
             && fs::read(&temporary).map_err(error)? == b"draft", "conflict changed file contents")?;
 
