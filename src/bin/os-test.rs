@@ -409,16 +409,91 @@ mod native {
         },
     ];
 
-    /// Cases that need the host-injected inbox. They are not part of the
-    /// default inventory, so a normal KVM run is unchanged.
-    const AUTORUN_CASES: &[Case] = &[Case {
-        id: "package.distribution",
-        timeout_seconds: 300,
-        run: package_distribution,
-    }];
+    /// These cases require a specific disposable disk or inbox.
+    const FIXTURE_CASES: &[Case] = &[
+        Case {
+            id: "package.distribution",
+            timeout_seconds: 300,
+            run: package_distribution,
+        },
+        Case {
+            id: "storage.unclean",
+            timeout_seconds: 30,
+            run: interrupted_copy,
+        },
+        Case {
+            id: "storage.bitmap",
+            timeout_seconds: 30,
+            run: || protected_data(appcore::storage::ReadOnlyReason::Errors),
+        },
+        Case {
+            id: "storage.repaired",
+            timeout_seconds: 30,
+            run: || {
+                let snapshot = appcore::storage::inventory().map_err(error)?;
+                require(
+                    snapshot.entries.iter().any(|entry| {
+                        entry.mount.as_deref() == Some("/") && entry.read_only == Some(false)
+                    }),
+                    "Data did not return to read-write after repair",
+                )?;
+                require(
+                    fs::read("/tmp/recovery-original").map_err(error)? == b"original contents\n",
+                    "original file unavailable after repair",
+                )
+            },
+        },
+    ];
+
+    fn interrupted_copy() -> TestResult {
+        let snapshot = appcore::storage::inventory().map_err(error)?;
+        if snapshot.entries.iter().any(|entry| {
+            entry.mount.as_deref() == Some("/") && entry.read_only == Some(true)
+        }) {
+            return protected_data(appcore::storage::ReadOnlyReason::Unclean);
+        }
+
+        // The first boot must be interrupted by the host. If the second
+        // boot is wrongly writable, create_new refuses to replace evidence.
+        let source = "/tmp/test-inbox/source";
+        require(fs::metadata(source).map_err(error)?.len() == 32 * 1024 * 1024,
+            "missing copy fixture")?;
+        let path = "/tmp/recovery-original";
+        let mut file = fs::OpenOptions::new().write(true).create_new(true)
+            .open(path).map_err(error)?;
+        file.write_all(b"original contents\n").map_err(error)?;
+        file.sync_all().map_err(error)?;
+        drop(file);
+        // Use the same cp entry point as cli.files. The standalone cp binary
+        // also requests home write access, which os-test cannot delegate.
+        let result = coreutils::transfer::Transfer::Copy.run(&[source.into(), path.into()]);
+        Err(format!("copy terminated before interruption: {result:?}"))
+    }
+
+    fn protected_data(expected: appcore::storage::ReadOnlyReason) -> TestResult {
+        const EROFS: i32 = 30;
+        let observed = appcore::storage::inventory_observation().map_err(error)?;
+        let root = observed.snapshot.entries.iter()
+            .find(|entry| entry.mount.as_deref() == Some("/"))
+            .ok_or_else(|| "Data mount missing".to_owned())?;
+        let reason = observed.read_only_reason(root.id).map_err(error)?;
+        require(root.read_only == Some(true) && reason == expected,
+            &format!("expected read-only Data ({expected:?}), got {root:?}, {reason:?}"))?;
+        require(fs::read("/tmp/recovery-original").map_err(error)? == b"original contents\n",
+            "Data lost the original file")?;
+        let probe = format!("/tmp/recovery-write-{}", std::process::id());
+        match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Err(e) if e.raw_os_error() == Some(EROFS) => Ok(()),
+            Err(e) => Err(format!("expected EROFS, got {e}")),
+            Ok(_) => {
+                let _ = fs::remove_file(probe);
+                Err("Data accepted a write".to_owned())
+            }
+        }
+    }
 
     pub fn run_one(id: &str) -> i32 {
-        if let Some(case) = AUTORUN_CASES.iter().find(|case| case.id == id) {
+        if let Some(case) = FIXTURE_CASES.iter().find(|case| case.id == id) {
             return mochios_test_support::run_case(core::slice::from_ref(case), id);
         }
         mochios_test_support::run_case(CASES, id)
@@ -1044,7 +1119,7 @@ mod native {
         for id in selected {
             let case = CASES
                 .iter()
-                .chain(AUTORUN_CASES)
+                .chain(FIXTURE_CASES)
                 .find(|case| case.id == id)
                 .ok_or_else(|| format!("unknown test case: {id}"))?;
             chosen.push(Case {
