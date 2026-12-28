@@ -429,6 +429,11 @@ mod native {
         Case {
             id: "storage.unclean",
             timeout_seconds: 30,
+            run: || protected_data(appcore::storage::ReadOnlyReason::Unclean),
+        },
+        Case {
+            id: "storage.interrupted",
+            timeout_seconds: 30,
             run: interrupted_copy,
         },
         Case {
@@ -497,7 +502,9 @@ mod native {
         if snapshot.entries.iter().any(|entry| {
             entry.mount.as_deref() == Some("/") && entry.read_only == Some(true)
         }) {
-            return protected_data(appcore::storage::ReadOnlyReason::Unclean);
+            // The host independently checks the exact reason against the
+            // offline allocation diagnostics for this particular power cut.
+            return protected_data(interruption_reason()?);
         }
 
         // The first boot must be interrupted by the host. If the second
@@ -515,6 +522,18 @@ mod native {
         // also requests home write access, which os-test cannot delegate.
         let result = coreutils::transfer::Transfer::Copy.run(&[source.into(), path.into()]);
         Err(format!("copy terminated before interruption: {result:?}"))
+    }
+
+    fn interruption_reason() -> Result<appcore::storage::ReadOnlyReason, String> {
+        use appcore::storage::ReadOnlyReason::{Unclean, Errors};
+        let observation = appcore::storage::inventory_observation().map_err(error)?;
+        let root = observation.snapshot.entries.iter()
+            .find(|entry| entry.mount.as_deref() == Some("/") && entry.read_only == Some(true))
+            .ok_or_else(|| "interrupted Data is not protected".to_owned())?;
+        match observation.read_only_reason(root.id).map_err(error)? {
+            reason @ (Unclean | Errors) => Ok(reason),
+            other => Err(format!("unexpected interruption diagnosis: {other:?}")),
+        }
     }
 
     fn protected_data(expected: appcore::storage::ReadOnlyReason) -> TestResult {
@@ -1285,6 +1304,11 @@ mod native {
         let status = run_suite(&cases, &mut reporter)
             .map(|passed| if passed { 0 } else { 1 })
             .map_err(|error| error.to_string())?;
+        if status == 0 && selected.iter().any(|id| id == "storage.interrupted") {
+            let reason = interruption_reason()?;
+            p::io::stdout(format!("\nMOCHIOS_STORAGE_REASON {run_id} {reason:?}\n").as_bytes())
+                .map_err(error)?;
+        }
         finish_report(run_id, status).map_err(|error| error.to_string())?;
         Ok(status)
     }
