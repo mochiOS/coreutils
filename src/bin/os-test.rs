@@ -1007,6 +1007,26 @@ mod native {
                 && !entries.iter().any(|e| e.parent == Some(extra.id)),
             "unexpected secondary disk geometry, layout, or mount",
         )?;
+        let boot = entries.iter().find(|e| e.kind == Kind::Disk && e.id != extra.id)
+            .ok_or_else(|| "boot disk missing".to_owned())?;
+        require(
+            boot.capacity > 0 && !boot.capacity_from_partition_map
+                && boot.sector_bytes != 0 && boot.capacity % u64::from(boot.sector_bytes) == 0,
+            "boot disk has no measured capacity",
+        )?;
+        for mount in ["/", "/system"] {
+            let parent = entries.iter().find(|e| e.mount.as_deref() == Some(mount))
+                .and_then(|e| e.parent);
+            let part = entries.iter().find(|e| e.kind == Kind::Partition && Some(e.id) == parent)
+                .ok_or_else(|| format!("missing partition for {mount}"))?;
+            require(
+                part.parent == Some(boot.id) && part.capacity > 0
+                    && part.start_sector.checked_mul(u64::from(boot.sector_bytes))
+                        .and_then(|start| start.checked_add(part.capacity))
+                        .is_some_and(|end| end <= boot.capacity),
+                "mount outside reported boot disk",
+            )?;
+        }
         require(
             entries.iter().any(|e| e.mount.as_deref() == Some("/") && e.read_only == Some(false))
                 && entries.iter().any(|e| e.mount.as_deref() == Some("/system")
