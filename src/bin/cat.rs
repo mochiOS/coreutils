@@ -1,24 +1,32 @@
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 fn main() -> io::Result<()> {
-    let args = coreutils::args();
-    if args.is_empty() {
-        coreutils::usage("cat", "FILE...");
-    }
-
+    let mut args = std::env::args_os().skip(1).peekable();
     let mut stdout = io::stdout().lock();
-    let mut buffer = [0_u8; 4096];
+    let mut failed = false;
 
+    if args.peek().is_none() {
+        io::copy(&mut io::stdin().lock(), &mut stdout)?;
+    }
     for arg in args {
-        let mut file = File::open(&arg)?;
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            stdout.write_all(&buffer[..read])?;
+        if arg == "-" {
+            io::copy(&mut io::stdin().lock(), &mut stdout)?;
+            continue;
         }
+        match File::open(&arg) {
+            Ok(mut file) => {
+                io::copy(&mut file, &mut stdout)?;
+            }
+            Err(error) => {
+                eprintln!("cat: {}: {error}", arg.to_string_lossy());
+                failed = true;
+            }
+        }
+    }
+    stdout.flush()?;
+    if failed {
+        std::process::exit(1);
     }
     Ok(())
 }

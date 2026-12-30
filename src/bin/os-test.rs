@@ -680,7 +680,27 @@ mod native {
             .stdout(fs::File::create(&file).map_err(error)?)
             .status().map_err(error)?;
         require(status.success(), "echo failed")?;
-        require(fs::read(&file).map_err(error)? == "mochi OS 日本語 42\n".as_bytes(), "argv or redirected stdout changed")
+        require(fs::read(&file).map_err(error)? == "mochi OS 日本語 42\n".as_bytes(), "argv or redirected stdout changed");
+
+        let input = dir.0.join("input");
+        let output = dir.0.join("copy");
+        let bytes = [0, 255, 10, 65].repeat(2049);
+        fs::write(&input, &bytes).map_err(error)?;
+        for mixed in [false, true] {
+            let mut cat = Command::new("/system/bin/cat");
+            let mut expected = bytes.clone();
+            if mixed {
+                cat.arg(&file).arg("-").arg("-").arg(&file);
+                let text = fs::read(&file).map_err(error)?;
+                expected = [text.as_slice(), &bytes, &text].concat();
+            }
+            let status = cat.stdin(fs::File::open(&input).map_err(error)?)
+                .stdout(fs::File::create(&output).map_err(error)?)
+                .status().map_err(error)?;
+            require(status.success(), "cat failed")?;
+            require(fs::read(&output).map_err(error)? == expected, "cat changed stdin bytes or operand order")?;
+        }
+        Ok(())
     }
 
     fn path_resolution() -> TestResult {
