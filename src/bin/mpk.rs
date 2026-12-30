@@ -71,6 +71,10 @@ fn main() -> io::Result<()> {
     };
     println!("{} {}...", mutation.present_participle(), subject);
     match mutate_via_package_service(mutation, &subject) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            eprintln!("mpk: {error}");
+            std::process::exit(5);
+        }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             eprintln!(
                 "mpk: Package state or trust data changed or authorization expired; retry to request fresh authorization"
