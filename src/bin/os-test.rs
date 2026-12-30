@@ -680,7 +680,7 @@ mod native {
             .stdout(fs::File::create(&file).map_err(error)?)
             .status().map_err(error)?;
         require(status.success(), "echo failed")?;
-        require(fs::read(&file).map_err(error)? == "mochi OS 日本語 42\n".as_bytes(), "argv or redirected stdout changed");
+        require(fs::read(&file).map_err(error)? == "mochi OS 日本語 42\n".as_bytes(), "argv or redirected stdout changed")?;
 
         let input = dir.0.join("input");
         let output = dir.0.join("copy");
