@@ -41,6 +41,13 @@ path = "/system/bin/false"
 kind = "application"
 
 [[binary]]
+path = "/system/bin/sync"
+kind = "application"
+requires = [
+    "fs.read.all",
+]
+
+[[binary]]
 path = "/system/bin/cat"
 kind = "application"
 requires = [
